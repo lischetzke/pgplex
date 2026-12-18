@@ -1,0 +1,50 @@
+# Weekly: when linuxserver publishes a newer Plex image, pin it, build (ABI check) and test, and
+# open a pull request. Never merges by itself: a new Plex can change its SQL.
+name: plex-bump
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Newest linuxserver Plex tag
+        id: tag
+        run: |
+          tag=$(curl -fsS "https://hub.docker.com/v2/repositories/linuxserver/plex/tags?page_size=100&ordering=last_updated" |
+            python3 -c "import json,sys,re
+          t=[r['name'] for r in json.load(sys.stdin)['results'] if re.match(r'^\d+\.\d+\.\d+\.\d+-[0-9a-f]+-ls\d+$', r['name'])]
+          print('\n'.join(t))" | sort -V | tail -1)
+          . third_party/versions.env
+          echo "current=${PLEX_IMAGE##*:} newest=$tag"
+          [ -n "$tag" ] && [ "$tag" != "${PLEX_IMAGE##*:}" ] && echo "tag=$tag" >> "$GITHUB_OUTPUT" || true
+      - name: Pin, build and test
+        if: steps.tag.outputs.tag
+        run: |
+          tools/plex-refresh.sh "lscr.io/linuxserver/plex:${{ steps.tag.outputs.tag }}"
+          ./build.sh
+          tools/dev.sh make test
+      - name: Open a pull request
+        if: steps.tag.outputs.tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          branch="plex-bump/$TAG"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then echo "PR branch exists"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add third_party
+          git commit -m "Pin Plex $TAG"
+          git push origin "$branch"
+          printf '%s\n\n%s\n\n%s\n' \
+            "linuxserver published \`$TAG\`. The library builds against it and the ABI check and unit tests pass." \
+            "Before merging, run the end-to-end tests locally (\`test/e2e.sh all\`). A new Plex can send SQL the translator has not seen." \
+            "🤖 Generated with [Claude Code](https://claude.com/claude-code)" > pr-body.md
+          gh pr create --head "$branch" --title "Pin Plex $TAG" --body-file pr-body.md
