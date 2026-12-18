@@ -1,0 +1,5 @@
+/* Export exactly the SQLite C API, like Plex's own libsqlite3.so. */
+{
+  global: sqlite3_*;
+  local: *;
+};

@@ -1,0 +1,9 @@
+# Build context: only what the build needs. Keeps .env and diagnostics out of Docker.
+*
+!Makefile
+!src/
+!tools/
+!third_party/plex/
+!docker/
+!scripts/
+!schema/

@@ -1,0 +1,35 @@
+# SQLite API functions pgplex defines itself (see src/shim/*.c).
+# The real implementations are compiled as pgplex_real_<name> and are not exported.
+sqlite3_open
+sqlite3_open_v2
+sqlite3_close
+sqlite3_close_v2
+sqlite3_prepare
+sqlite3_prepare_v2
+sqlite3_prepare_v3
+sqlite3_step
+sqlite3_reset
+sqlite3_finalize
+sqlite3_exec
+sqlite3_bind_blob
+sqlite3_bind_blob64
+sqlite3_bind_double
+sqlite3_bind_int
+sqlite3_bind_int64
+sqlite3_bind_null
+sqlite3_bind_text
+sqlite3_bind_text64
+sqlite3_bind_value
+sqlite3_bind_zeroblob
+sqlite3_clear_bindings
+sqlite3_create_function
+sqlite3_create_function_v2
+sqlite3_create_window_function
+sqlite3_create_collation
+sqlite3_create_collation_v2
+sqlite3_create_module
+sqlite3_create_module_v2
+sqlite3_collation_needed
+sqlite3_backup_init
+sqlite3_deserialize
+sqlite3_load_extension
