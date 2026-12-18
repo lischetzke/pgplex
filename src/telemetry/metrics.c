@@ -54,7 +54,6 @@ static pthread_cond_t scv, sdone;
 static pgx_influx_cfg scfg;
 static unsigned cfg_gen;
 static uint64_t flush_req, flush_done;
-static int forked;                                         /* sender must drop inherited state */
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static char host_name[128] = "-", proc_name[64] = "?";
 
@@ -141,6 +140,8 @@ static void init_conds(void)
     pthread_condattr_destroy(&ca);
 }
 
+static int pend_n;
+
 static void atfork_child(void)
 {
     atfork_parent();
@@ -154,7 +155,10 @@ static void atfork_child(void)
     atomic_store(&n_dropped, 0);
     init_conds();
     flush_req = flush_done = 0;
-    forked = 1;
+    /* Now, not when the sender restarts: by then the child may have reused the socket's fd number. */
+    pgx_influx_reset(1);
+    /* shortcut: the parent's pending bodies leak in the child (the sender may have been inside pend_pop), rare (fork without exec) */
+    pend_n = 0;
     int on = ST_ON;
     atomic_compare_exchange_strong(&state, &on, ST_NOTHREAD);
 }
@@ -195,6 +199,8 @@ static void *sender_main(void *arg);
 static int ensure_started(void)
 {
     pthread_once(&once, do_once);
+    const char *err = NULL;
+    int rc = 0;
     pthread_mutex_lock(&start_mu);
     int s = atomic_load(&state);
     if (s == ST_UNINIT) {
@@ -211,7 +217,7 @@ static int ensure_started(void)
             cfg_gen++;
             pthread_mutex_unlock(&smu);
             if (ok) s = ST_NOTHREAD;
-            else PGLOG(PGL_ERROR, "metrics", "PGPLEX_INFLUX_* value too long, metrics disabled");
+            else err = "PGPLEX_INFLUX_* value too long, metrics disabled";
         }
     }
     if (s == ST_NOTHREAD) {
@@ -220,15 +226,17 @@ static int ensure_started(void)
         pthread_attr_init(&at);
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&at, 256 * 1024);
-        if (pthread_create(&t, &at, sender_main, NULL) == 0) s = ST_ON;
+        if ((rc = pthread_create(&t, &at, sender_main, NULL)) == 0) s = ST_ON;
         else {
-            PGLOG(PGL_ERROR, "metrics", "cannot start the metrics thread: %s", strerror(errno));
+            err = "cannot start the metrics thread";
             s = ST_OFF;
         }
         pthread_attr_destroy(&at);
     }
     atomic_store(&state, s);
     pthread_mutex_unlock(&start_mu);
+    /* logged outside start_mu: the logger's fork handler may run before ours and hold its lock */
+    if (err) PGLOG(PGL_ERROR, "metrics", "%s%s%s", err, rc ? ": " : "", rc ? strerror(rc) : "");
     return s == ST_ON;
 }
 
@@ -390,6 +398,7 @@ void pgx_metrics_build(jbuf *out, uint64_t ts)
             memset(k.state, 0, sizeof k.state);
             agg *a = slot(by_stmt, MERGE_CAP, &k);
             if (a) agg_merge(a, e);
+            else atomic_fetch_add_explicit(&n_overflow, e->count, RLX);
             if (!e->k.state[0]) continue;
             memset(&k, 0, sizeof k);
             memcpy(k.db, e->k.db, sizeof k.db);
@@ -494,7 +503,6 @@ void pgx_metrics_build(jbuf *out, uint64_t ts)
 
 static char *pend[PENDING_MAX];
 static size_t pend_len[PENDING_MAX];
-static int pend_n;
 
 static void pend_pop(void)
 {
@@ -532,12 +540,6 @@ static void *sender_main(void *arg)
     unsigned gen;
     uint64_t next = 0, retry_at = 0, backoff = 0;
     pthread_mutex_lock(&smu);
-    if (forked) {
-        /* shortcut: the parent's pending bodies are leaked rather than freed in the child, rare (fork without exec) */
-        forked = 0;
-        pend_n = 0;
-        pgx_influx_reset(1);
-    }
     gen = cfg_gen - 1;
     pthread_mutex_unlock(&smu);
     for (;;) {

@@ -1,5 +1,6 @@
 /* InfluxDB v2 write client: HTTP/1.1 POST over TCP or TLS (mbedTLS), one keep-alive connection.
- * Only the metrics sender thread calls into this file, so its state needs no locking.
+ * Only the metrics sender thread (and a fork child before it restarts) calls into this file, so its
+ * state needs no locking.
  * SPDX-License-Identifier: LGPL-3.0-only */
 #include "telemetry/metrics_internal.h"
 #include "common/log.h"
@@ -302,7 +303,8 @@ static int read_response(int *keep)
         have += (size_t)r;
     }
     buf[have] = 0;
-    if (have < 12 || strncmp(buf, "HTTP/1.", 7)) return -1;
+    /* the header scan below uses str* functions, which stop at a NUL */
+    if (have < 12 || strncmp(buf, "HTTP/1.", 7) || memchr(buf, 0, (size_t)(eoh - buf))) return -1;
     int status = atoi(buf + 9);
     *keep = buf[7] == '1';
     long long clen = -1;

@@ -16,7 +16,8 @@ typedef struct {
 /* POSTs one line-protocol body to {url}/api/v2/write. Returns the HTTP status, or -1 when no
  * response was received (DNS, connect, TLS or I/O failure). Called by the sender thread only. */
 int  pgx_influx_write(const pgx_influx_cfg *c, const char *body, size_t len);
-/* Closes the keep-alive connection. after_fork: the TLS state belongs to the parent, abandon it. */
+/* Closes the keep-alive connection. after_fork (from the fork child handler): the TLS state belongs
+ * to the parent, abandon it. */
 void pgx_influx_reset(int after_fork);
 
 /* Line protocol tag key/value escaping (also replaces control characters, which it cannot carry). */

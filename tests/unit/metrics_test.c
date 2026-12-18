@@ -4,11 +4,14 @@
 #include "telemetry/metrics_internal.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -143,6 +146,34 @@ static void test_threads(void)
     jb_free(&b);
 }
 
+/* Many distinct keys across many stripes: every call is either in a pgplex_stmt count or in overflow. */
+static void *distinct_keys(void *arg)
+{
+    char verb[12];
+    for (int j = 0; j < 128; j++) {
+        snprintf(verb, sizeof verb, "v%d_%d", (int)(intptr_t)arg, j);
+        pgx_metric_stmt("library", verb, "pg", 1, 0, NULL);
+    }
+    return NULL;
+}
+
+static void test_overflow_accounting(void)
+{
+    jbuf b;
+    jb_init(&b);
+    build(&b);
+    pthread_t t[64];
+    for (int i = 0; i < 64; i++) pthread_create(&t[i], NULL, distinct_keys, (void *)(intptr_t)i);
+    for (int i = 0; i < 64; i++) pthread_join(t[i], NULL);
+    build(&b);
+    long long total = 0;
+    for (const char *p = b.p; (p = strstr(p, ",verb=v")); p++) total += atoll(strstr(p, " count=") + 7);
+    const char *ov = strstr(b.p, "pgplex_metrics,");
+    if (ov) total += atoll(strstr(ov, " overflow=") + 10);
+    CHECK(total == 64 * 128);
+    jb_free(&b);
+}
+
 /* ---- capturing HTTP(S) server ---- */
 
 typedef struct {
@@ -151,6 +182,8 @@ typedef struct {
     mbedtls_pk_context *key;
     atomic_int stop;
     int conns, reqs, hs_fail, tls_ver;
+    const char *raw;                              /* answer bytes instead of 204, raw_len long */
+    size_t raw_len;
     char req[4][8192];
     pthread_t th;
 } srv;
@@ -204,7 +237,9 @@ static void serve_conn(sconn *c)
         }
         if (s->reqs < 4) memcpy(s->req[s->reqs], buf, have + 1);
         s->reqs++;
-        if (s->fail_first > 0) {
+        if (s->raw) {
+            if (send(c->fd, s->raw, s->raw_len, MSG_NOSIGNAL) < 0) return;
+        } else if (s->fail_first > 0) {
             s->fail_first--;
             srv_write(c, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\n\r\nbusy\n");
         } else {
@@ -345,6 +380,89 @@ static void test_fork(void)
     CHECK(strstr(s.req[1], "verb=parent") && !strstr(s.req[1], "verb=child"));
 }
 
+/* A NUL byte in the response head must not crash the header parser. */
+static void test_bad_response(void)
+{
+    static srv s;
+    static const char resp[] = "HTTP/1.1 204 No\0Content\r\nX-A: 1\r\n\r\n";
+    memset(&s, 0, sizeof s);
+    s.raw = resp;
+    s.raw_len = sizeof resp - 1;
+    srv_start(&s);
+    char url[128];
+    snprintf(url, sizeof url, "http://127.0.0.1:%d", s.port);
+    pgx_influx_cfg c = cfg(url, NULL);
+    pgx_metrics_configure_for_test(&c, NULL, NULL);
+    pgx_metrics_stats st0, st1;
+    pgx_metrics_get_stats(&st0);
+    pgx_metrics_flush(5000);
+    srv_stop(&s);
+    pgx_metrics_get_stats(&st1);
+    CHECK(s.reqs >= 1);
+    CHECK(st1.sent == st0.sent && st1.failed == st0.failed + 1);
+}
+
+/* A 4xx other than 429 can never succeed: the interval is dropped, not resent. */
+static void test_rejected(void)
+{
+    static srv s;
+    static const char resp[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\n\r\nbad";
+    memset(&s, 0, sizeof s);
+    s.raw = resp;
+    s.raw_len = sizeof resp - 1;
+    srv_start(&s);
+    char url[128];
+    snprintf(url, sizeof url, "http://127.0.0.1:%d", s.port);
+    pgx_influx_cfg c = cfg(url, NULL);
+    pgx_metrics_configure_for_test(&c, NULL, NULL);
+    pgx_metrics_stats st0, st1;
+    pgx_metrics_get_stats(&st0);
+    pgx_metric_stmt("library", "first", "pg", 1, 1, NULL);
+    pgx_metrics_flush(5000);
+    pgx_metrics_get_stats(&st1);
+    CHECK(st1.dropped == st0.dropped + 1 && st1.failed == st0.failed + 1);
+    pgx_metrics_flush(5000);
+    srv_stop(&s);
+    CHECK(s.conns == 1 && s.reqs == 2);
+    CHECK(strstr(s.req[0], "verb=first") && !strstr(s.req[1], "verb=first"));
+}
+
+/* The forked child must not close a descriptor number it reused after the fork, even if the
+ * parent's InfluxDB connection had that number. */
+static void test_fork_fd(void)
+{
+    static srv s;
+    memset(&s, 0, sizeof s);
+    srv_start(&s);
+    char url[128];
+    snprintf(url, sizeof url, "http://127.0.0.1:%d", s.port);
+    pgx_influx_cfg c = cfg(url, NULL);
+    pgx_metrics_configure_for_test(&c, NULL, NULL);
+    pgx_metrics_flush(5000);                       /* parent now holds a keep-alive connection */
+    int conn_fd = -1;
+    for (int fd = 3; fd < 1024 && conn_fd < 0; fd++) {
+        struct sockaddr_in a;
+        socklen_t al = sizeof a;
+        if (getpeername(fd, (struct sockaddr *)&a, &al) == 0 && a.sin_family == AF_INET && ntohs(a.sin_port) == s.port)
+            conn_fd = fd;
+    }
+    CHECK(conn_fd >= 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int f = open("/dev/null", O_RDONLY);
+        if (f < 0 || conn_fd < 0) _exit(2);
+        if (dup2(f, conn_fd) != conn_fd) _exit(3);      /* the child's own file, same number */
+        pgx_metric_stmt("library", "child", "pg", 1, 1, NULL);
+        pgx_metrics_flush(1000);                   /* starts the child's sender */
+        struct stat sb;
+        _exit(fstat(conn_fd, &sb) == 0 && S_ISCHR(sb.st_mode) ? 0 : 1);   /* still /dev/null */
+    }
+    int ws = -1;
+    waitpid(pid, &ws, 0);
+    CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    srv_stop(&s);
+}
+
 /* ---- TLS ---- */
 
 static void mkkey(mbedtls_pk_context *k)
@@ -389,6 +507,10 @@ static int tls_round(mbedtls_x509_crt *crt, mbedtls_pk_context *key, int tls_max
     pgx_influx_cfg c = cfg(url, ca_file);
     pgx_metrics_configure_for_test(&c, NULL, NULL);
     pgx_metrics_flush(10000);
+    if (s.reqs) {
+        pgx_metrics_flush(10000);                  /* second report on the same TLS connection */
+        CHECK(s.conns == 1 && s.reqs == 2);
+    }
     srv_stop(&s);
     *ver = s.tls_ver;
     *hs_fail = s.hs_fail;
@@ -427,12 +549,12 @@ static void test_tls(void)
     int ver, hs_fail;
     pgx_metrics_stats st0, st1;
     pgx_metrics_get_stats(&st0);
-    CHECK(tls_round(&ok, &ksrv, MBEDTLS_SSL_VERSION_TLS1_3, ca_file, &ver, &hs_fail) == 1);
+    CHECK(tls_round(&ok, &ksrv, MBEDTLS_SSL_VERSION_TLS1_3, ca_file, &ver, &hs_fail) == 2);
     CHECK(ver == MBEDTLS_SSL_VERSION_TLS1_3);
-    CHECK(tls_round(&ok, &ksrv, MBEDTLS_SSL_VERSION_TLS1_2, ca_file, &ver, &hs_fail) == 1);
+    CHECK(tls_round(&ok, &ksrv, MBEDTLS_SSL_VERSION_TLS1_2, ca_file, &ver, &hs_fail) == 2);
     CHECK(ver == MBEDTLS_SSL_VERSION_TLS1_2);
     pgx_metrics_get_stats(&st1);
-    CHECK(st1.sent == st0.sent + 2);
+    CHECK(st1.sent == st0.sent + 4);
 
     /* certificate for another name, then one from a CA the client does not trust: no request may leave */
     CHECK(tls_round(&wrong_host, &ksrv, MBEDTLS_SSL_VERSION_TLS1_3, ca_file, &ver, &hs_fail) == 0);
@@ -469,8 +591,12 @@ int main(void)
     test_escape_and_pct();
     test_aggregation();
     test_threads();
+    test_overflow_accounting();
     test_http();
     test_fork();
+    test_fork_fd();
+    test_bad_response();
+    test_rejected();
     test_tls();
     pgx_metrics_configure_for_test(NULL, NULL, NULL);
     TEST_DONE();
