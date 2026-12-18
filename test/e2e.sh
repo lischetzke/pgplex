@@ -102,6 +102,28 @@ exercise() { # scan state, watched state, search, restart persistence
     check "still $EXPECT_EPISODES episodes after restart" test "$(episodes)" -eq "$EXPECT_EPISODES"
 }
 
+# ChuckPa's DBRepair: local runs only. Its license forbids redistribution, so it is downloaded
+# (pinned by hash) into test/.cache and never committed or put into an image. Skipped in CI.
+DBREPAIR_VERSION=26.11.01
+DBREPAIR_SHA256=ab560e4c51a35914a640c98677c1a3c2bc825c9b7c1e2c76bf6462f455344354
+dbrepair() { # label: DBRepair "check" on $CFG's databases, Plex stopped
+    [ -z "${CI:-}" ] || { printf '  skip DBRepair (CI)\n'; return 0; }
+    local dir=.cache/dbrepair-$DBREPAIR_VERSION
+    if [ ! -x "$dir/DBRepair" ]; then
+        mkdir -p "$dir"
+        curl -fsSL -o "$dir/DBRepair.zip" \
+            "https://github.com/ChuckPa/DBRepair/releases/download/v$DBREPAIR_VERSION/DBRepair-$DBREPAIR_VERSION-Linux-x86_64.zip"
+        echo "$DBREPAIR_SHA256  $dir/DBRepair.zip" | sha256sum -c --quiet -
+        (cd "$dir" && unzip -oq DBRepair.zip DBRepair && rm DBRepair.zip)
+    fi
+    local out
+    out=$(docker run --rm --entrypoint "" -v "$PWD/$CFG/$DBDIR:/db" -v "$PWD/$dir:/dbrepair:ro" \
+        "${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}" \
+        sh -c 'cd /tmp && /dbrepair/DBRepair --databases /db --notrunning check exit' 2>&1)
+    check "DBRepair check ($1): main" grep -q 'Main  DB is OK' <<<"$out"
+    check "DBRepair check ($1): blobs" grep -q 'Blobs DB is OK' <<<"$out"
+}
+
 psql_() { "${DC[@]}" exec -T postgres psql -U plex -d plex -tAc "$1" | tr -d '\r'; }
 
 # ---------------------------------------------------------------------------------------------
@@ -141,9 +163,11 @@ test_migrate() {
     integrity
     log_errors
     "${DC[@]}" stop plex >/dev/null
+    dbrepair "pgplex shadow"
 
     log "pgplex -> SQLite, then stock Plex"
     PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-sqlite.sh" --config "$PWD/$CFG" --network $net
+    dbrepair "migrated back to SQLite"
     SVC=plex-stock
     "${DC[@]}" --profile stock up -d plex-stock
     wait_up
