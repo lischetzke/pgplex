@@ -21,8 +21,11 @@ PostgreSQL and run there.
 
 ## Quick start (stock linuxserver image, amd64)
 
-1. Download `libsqlite3.so` and `pgplex-migrate` from the release that matches your Plex version.
-   Each release is built for one Plex version. Use `VERSION=docker` and never `VERSION=latest`:
+1. Clone this repository and check out the release tag that matches your Plex version, so that
+   `scripts/` fits the binaries. Download `libsqlite3.so`, `pgplex-migrate` and `SHA256SUMS` from
+   that [release](https://github.com/lischetzke/pgplex/releases) into `dist/`, then run
+   `cd dist && sha256sum -c SHA256SUMS && chmod +x pgplex-migrate`. Or run `./build.sh`, which
+   writes `dist/`. Each release is built for one Plex version. Use `VERSION=docker` and never `VERSION=latest`:
    a Plex update that pgplex was not built for can break it.
 2. Stop Plex and move the existing databases: `scripts/migrate-sqlite-to-pgplex.sh` (see
    [Migration](#migration)). A new server needs no migration: on its first start Plex copies its
@@ -113,9 +116,17 @@ Metrics are sent to InfluxDB with the line protocol, once per interval:
 
 ## Migration
 
+Step-by-step guides: [fresh install](docs/guides/fresh-install.md),
+[SQLite to pgplex](docs/guides/sqlite-to-pgplex.md), [plex-postgresql to pgplex](docs/guides/plexpg-to-pgplex.md),
+[pgplex back to SQLite](docs/guides/pgplex-to-sqlite.md), [pgplex back to plex-postgresql](docs/guides/pgplex-to-plexpg.md).
+
 All scripts run `pgplex-migrate` inside the pinned Plex image. They need Plex's loader, its ICU
-and the "Plex SQLite" shell. **Stop Plex first.** A script refuses to run while any other client
-is connected to the database, because a running pgplex or plex-postgresql leaves no other trace.
+and the "Plex SQLite" shell. **Stop Plex first.** A script refuses to run while a container on the
+same Docker host can write Plex's database directory; `--stop-plex` stops those containers for you
+and leaves them stopped, so you start Plex again with the image that fits the result. `pgplex-migrate`
+itself refuses while a SQLite file is still in use or any other client is connected to the
+database, which also catches a Plex on another host: a running pgplex or plex-postgresql leaves no
+other trace.
 Files written along the way are readable by root only. The results get the owner and mode of the
 files they replace.
 
@@ -127,7 +138,7 @@ files they replace.
 | `scripts/migrate-pgplex-to-plexpg.sh` | Same as above, then moves the pgplex schemas aside. To finish, move the two files into a directory that plex-postgresql mounts at `/source-db`; it imports them into its empty schema on its next start. |
 
 ```sh
-scripts/migrate-sqlite-to-pgplex.sh --config /srv/plex/config --env-file plex.env --network plex_default
+scripts/migrate-sqlite-to-pgplex.sh --config /srv/plex/config --env-file /srv/plex/plex.env --network plex_default
 ```
 
 Options after `--` go to `pgplex-migrate`:
@@ -152,7 +163,8 @@ moves each marker along with the file it belongs to, as `*.plexpg-<time>.plex-pg
   1. Stop Plex.
   2. Rename the schemas: `plex` to `plex_pgplex_<time>`, `plex_blobs` to `plex_blobs_pgplex_<time>`, then
      `plex_plexpg` to `plex`.
-  3. Rename both `*.plexpg-<time>` files and their markers back to their original names.
+  3. Move each pgplex shadow aside (`*.pgplex-shadow-<now>`), then rename both `*.plexpg-<time>`
+     files and their markers back to their original names.
   4. Switch the image back.
 - plex-postgresql created the `pg_trgm` extension in its own schema, and the rename moves it to
   `plex_plexpg`. Do not run `DROP SCHEMA plex_plexpg CASCADE`: that drops the extension, together with

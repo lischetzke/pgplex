@@ -127,6 +127,11 @@ dbrepair() { # label: DBRepair "check" on $CFG's databases, Plex stopped
     check "DBRepair check ($1): blobs" grep -q 'Blobs DB is OK' <<<"$out"
 }
 
+migrate_direct() { # pgplex-migrate CMD, without the script's container check
+    . ../third_party/versions.env
+    docker run --rm --entrypoint "" -v "$PWD/$CFG:/config" -v "$ROOT/dist/pgplex-migrate:/usr/local/bin/pgplex-migrate:ro" \
+        --network pgplex-e2e_default -e PLEX_PG_HOST=postgres -e PLEX_PG_PASSWORD=plex-test "$PLEX_IMAGE" /usr/local/bin/pgplex-migrate "$@"
+}
 psql_() { "${DC[@]}" exec -T postgres psql -U plex -d plex -tAc "$1" | tr -d '\r'; }
 
 # ---------------------------------------------------------------------------------------------
@@ -240,15 +245,20 @@ test_plexpg() {
     exercise
     integrity
     log_errors
-    # pgplex's shadow has no WAL: a running Plex is seen by its PostgreSQL connections
     out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-sqlite.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
-    check "migration refuses while Plex is running" grep -q 'stop Plex first' <<<"$out"
-    "${DC[@]}" stop plex >/dev/null
+    check "the script refuses while Plex's container is running" grep -q 'pgplex-e2e-plex-1 can write' <<<"$out"
+    # without the script (Plex on another host): pgplex's shadow has no WAL, Plex is seen by its PostgreSQL connections
+    out=$(migrate_direct pgplex-to-sqlite 2>&1) || true
+    check "pgplex-migrate refuses while Plex is connected" grep -q 'other connection(s) to this database.*stop Plex first' <<<"$out"
 
     log "pgplex -> plex-postgresql"
-    dbown   # the Plex container chowned /config to its PUID
-    PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-plexpg.sh" --config "$PWD/$CFG" --network $net
-    check "exported databases keep mode 600 and owner 911" test "$(dbstat | grep -cE '^600 911:911 com\.plexapp\.plugins\.library(\.blobs)?\.db$')" = 2
+    local before
+    before=$(dbstat | grep -E 'library(\.blobs)?\.db$')
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-plexpg.sh" --config "$PWD/$CFG" --network $net --stop-plex 2>&1)
+    printf '%s\n' "$out"
+    check "--stop-plex stopped Plex's container" grep -q 'stopping container pgplex-e2e-plex-1' <<<"$out"
+    check "Plex's container is stopped" test -z "$(docker ps -q --filter name=pgplex-e2e-plex-1)"
+    check "exported databases keep the mode and owner of the files they replace" test "$(dbstat | grep -E 'library(\.blobs)?\.db$')" = "$before"
     # plex-postgresql imports a SQLite library only from a separate source and into an empty schema
     mkdir -p data/e2e/source-db
     mv "$CFG/$DBDIR"/com.plexapp.plugins.library.db "$CFG/$DBDIR"/com.plexapp.plugins.library.blobs.db data/e2e/source-db/
