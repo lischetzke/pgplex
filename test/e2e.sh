@@ -196,6 +196,8 @@ restore_plexpg() { # fixture from fixture-plexpg.sh into a fresh environment
     "${DC[@]}" up -d --wait postgres >/dev/null
     psql_ "CREATE SCHEMA plex; CREATE EXTENSION pg_trgm WITH SCHEMA plex" >/dev/null
     "${DC[@]}" exec -T postgres pg_restore -U plex -d plex --no-owner < "$f/plex.pgdump" 2>&1 | grep -v 'already exists' || true
+    # a real library has ratings: plex-postgresql's computed column metadata_items.subtype is then set
+    psql_ "UPDATE plex.metadata_items SET rating_count = 1234 WHERE id = (SELECT min(id) FROM plex.metadata_items)" >/dev/null
     WATCHED=$(cat "$f/watched-key")
 }
 

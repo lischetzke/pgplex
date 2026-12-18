@@ -1,0 +1,23 @@
+# Rehearsal of the plex-postgresql -> pgplex migration on a copy of production data.
+# Driven by test/rehearse-plexpg.sh. Never runs Plex Media Server on that data.
+# The only network is internal: no container here can reach the internet (or plex.tv).
+name: pgplex-rehearsal
+networks:
+  isolated:
+    internal: true
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      - POSTGRES_USER=plex
+      - POSTGRES_PASSWORD=plex-rehearsal
+      - POSTGRES_DB=plex
+    networks: [isolated]
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "plex"]
+      interval: 2s
+      retries: 60
+volumes:
+  pgdata:
