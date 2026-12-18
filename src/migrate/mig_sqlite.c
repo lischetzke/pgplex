@@ -215,7 +215,8 @@ void mig_plex_sqlite(const char *dbpath, const char *sql)
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 0, tmpl, O_RDONLY, 0);
-    char *argv[] = {(char *)bin, "-bail", (char *)dbpath, NULL};
+    /* -safe: no .shell/.system/file dot-commands, whatever the schema text contains */
+    char *argv[] = {(char *)bin, "-safe", "-bail", (char *)dbpath, NULL};
     /* the child must never route to PostgreSQL, whatever file name it gets */
     size_t ne = 0;
     while (environ[ne]) ne++;

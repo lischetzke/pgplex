@@ -311,7 +311,9 @@ static void pgplex_to_sqlite_one(PGconn *pg, target *t)
             char *q = sqlite3_mprintf("DELETE FROM \"%w_content\"", tb->name);
             mig_sqlite_exec(db, q);
             sqlite3_free(q);
-            jb_printf(&after, "INSERT INTO \"%s\"(\"%s\") VALUES('rebuild');\n", tb->name, tb->name);
+            q = sqlite3_mprintf("INSERT INTO \"%w\"(\"%w\") VALUES('rebuild');\n", tb->name, tb->name);
+            jb_puts(&after, q);
+            sqlite3_free(q);
         } else {
             char *q = sqlite3_mprintf("DELETE FROM \"%w\"", tb->name);
             mig_sqlite_exec(db, q);
