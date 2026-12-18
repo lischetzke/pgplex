@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <strings.h>
 
 static pgplex_config cfg;
@@ -11,6 +12,18 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static char *env_str(const char *name, const char *def)
 {
     const char *v = getenv(name);
+    if (v && *v) return strdup(v);
+    return def ? strdup(def) : NULL;
+}
+
+/* PGPLEX_PG_X falls back to PLEX_PG_X, the names cgnl/plex-postgresql uses, so its env block keeps working. */
+static char *env_pg(const char *suffix, const char *def)
+{
+    char a[64], b[64];
+    snprintf(a, sizeof a, "PGPLEX_PG_%s", suffix);
+    snprintf(b, sizeof b, "PLEX_PG_%s", suffix);
+    const char *v = getenv(a);
+    if (!v || !*v) v = getenv(b);
     if (v && *v) return strdup(v);
     return def ? strdup(def) : NULL;
 }
@@ -52,13 +65,13 @@ static void load(void)
     cfg.log_binds = env_bool("PGPLEX_LOG_BINDS");
     cfg.trace_sqlite = env_bool("PGPLEX_TRACE_SQLITE");
 
-    cfg.pg_dsn = env_str("PGPLEX_PG_DSN", NULL);
-    cfg.pg_host = env_str("PGPLEX_PG_HOST", NULL);
-    cfg.pg_port = env_str("PGPLEX_PG_PORT", "5432");
-    cfg.pg_database = env_str("PGPLEX_PG_DATABASE", "plex");
-    cfg.pg_user = env_str("PGPLEX_PG_USER", "plex");
-    cfg.pg_password = env_str("PGPLEX_PG_PASSWORD", NULL);
-    cfg.pg_schema = env_str("PGPLEX_PG_SCHEMA", "plex");
+    cfg.pg_dsn = env_pg("DSN", NULL);
+    cfg.pg_host = env_pg("HOST", NULL);
+    cfg.pg_port = env_pg("PORT", "5432");
+    cfg.pg_database = env_pg("DATABASE", "plex");
+    cfg.pg_user = env_pg("USER", "plex");
+    cfg.pg_password = env_pg("PASSWORD", NULL);
+    cfg.pg_schema = env_str("PGPLEX_PG_SCHEMA", "plex");   /* no PLEX_PG_ alias: plex-postgresql data must never be opened by accident */
     cfg.pg_blobs_schema = env_str("PGPLEX_PG_BLOBS_SCHEMA", "plex_blobs");
     cfg.pg_connect_timeout = (int)env_long("PGPLEX_PG_CONNECT_TIMEOUT", 10, 1, 3600);
 

@@ -53,7 +53,8 @@ $(G)/real_rename.h: src/shim/wrapped.list
 	@mkdir -p $(G)
 	@{ echo '/* generated: real SQLite entry points that pgplex wraps */'; \
 	   for f in $(WRAPPED); do echo "#define $$f pgplex_real_$$f"; done; } > $@
-	@{ echo '/* generated */'; for f in $(WRAPPED); do echo "#undef $$f"; done; } > $(G)/real_unrename.h
+	@{ echo '/* generated: public names of the wrapped functions, same prototypes as the real ones */'; \
+	   for f in $(WRAPPED); do echo "#undef $$f"; echo "extern __typeof__(pgplex_real_$$f) $$f;"; done; } > $(G)/real_unrename.h
 
 $(B)/obj/sqlite3.o: $(SQLITE_DIR)/sqlite3.c $(G)/real_rename.h
 	@mkdir -p $(dir $@)

@@ -11,3 +11,6 @@ plex_redirect_pg.log
 /test/data/
 /test/.cache/
 /third_party/.cache/
+
+# agent worktrees and local tool state
+/.claude/
