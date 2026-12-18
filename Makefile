@@ -47,7 +47,7 @@ LIBS := $(PG_DIR)/lib/libpq.a $(PG_DIR)/lib/libpgcommon_shlib.a $(PG_DIR)/lib/li
   -L$(SDK_DIR) -licui18nplex -licuucplex -lpthread
 
 .PHONY: all check-abi clean
-all: $(B)/out/libsqlite3.so
+all: $(B)/out/libsqlite3.so $(B)/out/pgplex-migrate
 
 $(G)/real_rename.h: src/shim/wrapped.list
 	@mkdir -p $(G)
@@ -74,6 +74,17 @@ $(B)/out/libsqlite3.so: $(B)/obj/sqlite3.o $(OWN_OBJ) $(SQL_OBJ) src/shim/export
 	$(CC) -shared -o $@ -Wl,-soname,libsqlite3.so -Wl,--version-script=src/shim/exports.map \
 	  -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib' -Wl,-z,now -Wl,--build-id \
 	  $(B)/obj/sqlite3.o $(OWN_OBJ) $(SQL_OBJ) $(LIBS)
+
+# pgplex-migrate runs inside the Plex image: Plex's musl loader and ICU, the real SQLite linked in.
+MIGRATE_SRC := $(wildcard src/migrate/*.c)
+MIGRATE_OBJ := $(patsubst src/%.c,$(B)/obj/%.o,$(MIGRATE_SRC)) \
+  $(patsubst src/%.c,$(B)/obj/%.o,$(wildcard src/common/*.c src/translate/*.c))
+PLEX_LIB := /usr/lib/plexmediaserver/lib
+
+$(B)/out/pgplex-migrate: $(B)/obj/sqlite3.o $(MIGRATE_OBJ) $(SQL_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ -Wl,--dynamic-linker=$(PLEX_LIB)/ld-musl-x86_64.so.1 -Wl,-rpath,$(PLEX_LIB) -Wl,-z,now \
+	  $(B)/obj/sqlite3.o $(MIGRATE_OBJ) $(SQL_OBJ) $(LIBS)
 
 # ABI gate: same exports as Plex's libsqlite3, every undefined symbol resolvable inside Plex's own lib dir.
 check-abi: $(B)/out/libsqlite3.so
