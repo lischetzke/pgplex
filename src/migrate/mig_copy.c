@@ -200,7 +200,17 @@ static void put_copy(jbuf *b, const cval *v)
 
 static int has_column(sqlite3 *db, const char *table, const char *col)
 {
-    return sqlite3_table_column_metadata(db, "main", table, col, NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+    /* not sqlite3_table_column_metadata: it crashes on a virtual table that is not connected yet (rtree) */
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    if (pgplex_real_sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE", -1, &st,
+                                       NULL) == SQLITE_OK) {
+        pgplex_real_sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
+        pgplex_real_sqlite3_bind_text(st, 2, col, -1, SQLITE_STATIC);
+        found = pgplex_real_sqlite3_step(st) == SQLITE_ROW;
+    }
+    pgplex_real_sqlite3_finalize(st);
+    return found;
 }
 
 /* SQLite SELECT that yields the rowid first, then the PG columns in order. FTS4 tables are read
@@ -395,7 +405,8 @@ int64_t mig_copy_pg_to_pg(PGconn *src, const char *src_schema, PGconn *dst, cons
 {
     /* source columns and types */
     const char *p[2] = {src_schema, t->name};
-    PGresult *r = PQexecParams(src, "SELECT column_name, data_type FROM information_schema.columns "
+    PGresult *r = PQexecParams(src, "SELECT column_name, data_type, coalesce(column_default, '') LIKE 'nextval(%' OR is_identity = 'YES' "
+                                    "FROM information_schema.columns "
                                     "WHERE table_schema = $1 AND table_name = $2", 2, NULL, p, NULL, NULL, 0);
     if (PQresultStatus(r) != PGRES_TUPLES_OK) mig_die("columns of %s.%s: %s", src_schema, t->name, PQresultErrorMessage(r));
     if (PQntuples(r) == 0) {
@@ -406,10 +417,27 @@ int64_t mig_copy_pg_to_pg(PGconn *src, const char *src_schema, PGconn *dst, cons
     /* a source column the SQLite schema does not know would be lost */
     for (int k = 0; k < PQntuples(r); k++) {
         const char *c = PQgetvalue(r, k, 0);
+        if (!strcmp(PQgetvalue(r, k, 1), "tsvector")) continue;   /* plex-postgresql's derived search columns */
         int known = t->rowid_col && !strcasecmp(c, t->rowid_col);
         for (int i = 0; i < t->ncols && !known; i++) known = !strcasecmp(c, t->cols[i].name);
-        if (!known && !g_opt.force)
-            mig_die("%s.%s.%s is not in the SQLite schema (schemas out of sync?); --force drops it", src_schema, t->name, c);
+        if (known) continue;
+        if (PQgetvalue(r, k, 2)[0] == 't') {   /* a surrogate key plex-postgresql added (schema_migrations.id) */
+            mig_log("  %s.%s: generated key of the source, skipped", t->name, c);
+            continue;
+        }
+        /* plex-postgresql adds columns of newer Plex versions; empty ones lose nothing */
+        char *sq = qualified(src, src_schema, t->name), *cid = PQescapeIdentifier(src, c, strlen(c));
+        jbuf q;
+        jb_init(&q);
+        jb_printf(&q, "SELECT count(*) FROM %s WHERE %s IS NOT NULL", sq, cid);
+        PGresult *r2 = PQexec(src, q.p);
+        long long used = PQresultStatus(r2) == PGRES_TUPLES_OK ? atoll(PQgetvalue(r2, 0, 0)) : -1;
+        PQclear(r2);
+        jb_free(&q); free(sq); PQfreemem(cid);
+        if (used == 0) { mig_log("  %s.%s: not in the SQLite schema and empty, skipped", t->name, c); continue; }
+        if (!g_opt.force)
+            mig_die("%s.%s.%s is not in the SQLite schema and holds %lld values (schemas out of sync?); --force drops it",
+                    src_schema, t->name, c, used);
     }
     jbuf sel, cols;
     jb_init(&sel);
@@ -433,6 +461,18 @@ int64_t mig_copy_pg_to_pg(PGconn *src, const char *src_schema, PGconn *dst, cons
     }
     PQclear(r);
     char *sq = qualified(src, src_schema, t->name), *dq = qualified(dst, dst_schema, t->name);
+    if (src == dst) {   /* same database: one connection cannot stream COPY out and in at once */
+        jbuf q;
+        jb_init(&q);
+        jb_printf(&q, "INSERT INTO %s (%s) SELECT %s FROM %s", dq, cols.p ? cols.p : "", sel.p ? sel.p : "", sq);
+        r = PQexec(dst, q.p);
+        if (PQresultStatus(r) != PGRES_COMMAND_OK) mig_die("%s: %s", q.p, PQresultErrorMessage(r));
+        int64_t rows = atoll(PQcmdTuples(r));
+        PQclear(r);
+        jb_free(&q); jb_free(&sel); jb_free(&cols);
+        free(sq); free(dq);
+        return rows;
+    }
     jbuf out, in;
     jb_init(&out);
     jb_init(&in);

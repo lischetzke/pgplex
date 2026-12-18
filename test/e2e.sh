@@ -40,7 +40,7 @@ wait_up() {
 }
 
 reset() {
-    "${DC[@]}" --profile stock down -v --remove-orphans >/dev/null 2>&1 || true
+    "${DC[@]}" --profile stock --profile plexpg down -v --remove-orphans >/dev/null 2>&1 || true
     rm -rf data/e2e
     mkdir -p data/e2e data/logs
     : > data/logs/pgplex.log

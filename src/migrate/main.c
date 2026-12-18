@@ -222,7 +222,7 @@ static char *pg_migrations(PGconn *pg, const char *schema)
     char *sid = PQescapeIdentifier(pg, schema, strlen(schema));
     jbuf q;
     jb_init(&q);
-    jb_printf(&q, "SELECT version::text FROM %s.schema_migrations ORDER BY 1 COLLATE \"C\"", sid);
+    jb_printf(&q, "SELECT version::text FROM %s.schema_migrations ORDER BY version::text COLLATE \"C\"", sid);
     PQfreemem(sid);
     PGresult *r = PQexec(pg, q.p);
     if (PQresultStatus(r) != PGRES_TUPLES_OK) mig_die("%s: %s", q.p, PQresultErrorMessage(r));
@@ -482,12 +482,17 @@ int main(int argc, char **argv)
         for (int i = 0; i < n; i++) sqlite_to_pgplex_one(pg, &t[i]);
     } else if (!strcmp(cmd, "plexpg-to-pgplex")) {
         mig_pg_install_runtime(pg);
-        /* plex-postgresql moves only the library; its blobs.db is still a plain SQLite file */
         /* plex-postgresql's SQLite files carry its own schema, without Plex's virtual tables: the
          * schema comes from a fresh database made by this image's Plex (both files share it) */
         const char *tpl = opt_template ? opt_template : mig_plex_template();
         const char *src = plexpg_source(pg, tpl);
-        for (int i = 0; i < n; i++) plexpg_to_pgplex_one(pg, &t[i], tpl, src);
+        /* the blobs file of Plex's own template holds the rows a fresh blobs.db starts with */
+        char tpl_blobs[1100] = "";
+        const char *lib = strstr(tpl, "library.db");
+        if (!opt_template && lib)
+            snprintf(tpl_blobs, sizeof tpl_blobs, "%.*slibrary.blobs.db%s", (int)(lib - tpl), tpl, lib + 10);
+        for (int i = 0; i < n; i++)
+            plexpg_to_pgplex_one(pg, &t[i], !strcmp(t[i].what, "blobs") && exists(tpl_blobs) ? tpl_blobs : tpl, src);
     } else if (!strcmp(cmd, "pgplex-to-sqlite")) {
         for (int i = 0; i < n; i++) pgplex_to_sqlite_one(pg, &t[i]);
     } else if (!strcmp(cmd, "verify")) {
