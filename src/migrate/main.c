@@ -114,6 +114,15 @@ static void swap_in(const char *original, const char *replacement, const char *s
         rename(keep, original);
         mig_die("rename %s: %s", replacement, strerror(errno));
     }
+    /* the old file's WAL companions go with it (quiesce left the -wal empty), so the new file
+     * does not look in use or pick up a stale -shm */
+    static const char *const side[] = {"-wal", "-shm"};
+    for (int i = 0; i < 2; i++) {
+        char from[1100], to[1110];
+        snprintf(from, sizeof from, "%s%s", original, side[i]);
+        snprintf(to, sizeof to, "%s%s", keep, side[i]);
+        if (exists(from) && rename(from, to)) mig_die("rename %s: %s", from, strerror(errno));
+    }
     mig_log("  kept the previous file as %s", keep);
 }
 

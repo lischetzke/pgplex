@@ -110,7 +110,7 @@ void mig_pg_create(PGconn *pg, const char *schema, sqlite3 *src, const pgx_schem
         jb_printf(&b, "CREATE SCHEMA IF NOT EXISTS %s; CREATE TABLE IF NOT EXISTS %s.pgplex_schema_objects ("
                       "type text NOT NULL, name text PRIMARY KEY, tbl_name text, sql text);", id, id);
     PQfreemem(id);
-    mig_pg_exec(pg, b.p);
+    if (b.len) mig_pg_exec(pg, b.p);
     jb_reset(&b);
     set_search_path(pg, schema);
 

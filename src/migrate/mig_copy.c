@@ -55,6 +55,9 @@ static int text_to_int(const char *s, size_t n, int64_t *out)
     char buf[48];
     memcpy(buf, s, n);
     buf[n] = 0;
+    /* Plex's boolean spelling (DEFAULT 't'); the translator maps those defaults to 1/0 too */
+    if (!strcasecmp(buf, "t") || !strcasecmp(buf, "true")) { *out = 1; return 1; }
+    if (!strcasecmp(buf, "f") || !strcasecmp(buf, "false")) { *out = 0; return 1; }
     char *end;
     errno = 0;
     long long v = strtoll(buf, &end, 10);

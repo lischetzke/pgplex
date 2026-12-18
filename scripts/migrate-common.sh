@@ -36,7 +36,7 @@ run_migrate() {
         esac
     done
     [ -n "$config" ] && [ -d "$config" ] || usage
-    [ -x "$bin" ] || { echo "pgplex-migrate not found at $bin (run ./build.sh)" >&2; exit 1; }
+    [ -f "$bin" ] || { echo "pgplex-migrate not found at $bin (run ./build.sh)" >&2; exit 1; }
     # remaining "$@" are pgplex-migrate options; docker options are collected in a string of
     # -e NAME flags (names only: values stay in the environment, never on the command line)
     passenv=$(env | sed -n 's/^\(PGPLEX_PG_[A-Z_]*\|PLEX_PG_[A-Z_]*\)=.*/-e \1/p' | tr '\n' ' ')

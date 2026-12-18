@@ -33,6 +33,7 @@ void mig_make_shadow(const char *src, const char *dst, const pgx_schema *s);
 int64_t mig_sqlite_count(sqlite3 *db, const char *table);
 /* Runs SQL through Plex's own SQLite binary (it has Plex's FTS tokenizer and collations). */
 void mig_plex_sqlite(const char *dbpath, const char *sql);
+int mig_plex_sqlite_rc(const char *dbpath, const char *sql, int readonly);   /* 0 = success */
 
 /* Fresh library.db made by this image's Plex Media Server (blobs.db next to it, same schema).
  * Only inside the Plex image. */

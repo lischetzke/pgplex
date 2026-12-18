@@ -85,8 +85,21 @@ int mig_sqlite_check(sqlite3 *db, int quick)
 {
     sqlite3_stmt *st = NULL;
     int bad = 0;
-    if (pgplex_real_sqlite3_prepare_v2(db, quick ? "PRAGMA quick_check" : "PRAGMA integrity_check", -1, &st, NULL))
-        mig_die("integrity check: %s", pgplex_real_sqlite3_errmsg(db));
+    if (pgplex_real_sqlite3_prepare_v2(db, quick ? "PRAGMA quick_check" : "PRAGMA integrity_check", -1, &st, NULL)) {
+        /* FTS tables with Plex's own tokenizer ("collating") can only be checked by Plex's SQLite:
+         * it prints the findings, and a failing check ends the script with an error */
+        const char *path = sqlite3_db_filename(db, "main");
+        if (!path || !*path || !strstr(pgplex_real_sqlite3_errmsg(db), "tokenizer"))
+            mig_die("integrity check: %s", pgplex_real_sqlite3_errmsg(db));
+        char *q = sqlite3_mprintf("SELECT * FROM pragma_%s WHERE %s <> 'ok';\n"
+                                  "SELECT CASE WHEN (SELECT count(*) FROM pragma_%s WHERE %s <> 'ok') = 0 THEN 'integrity ok' "
+                                  "ELSE abs(-9223372036854775807 - 1) END;\n",   /* overflow error: -bail exits 1 */
+                                  quick ? "quick_check" : "integrity_check", quick ? "quick_check" : "integrity_check",
+                                  quick ? "quick_check" : "integrity_check", quick ? "quick_check" : "integrity_check");
+        int rc = mig_plex_sqlite_rc(path, q, 1);
+        sqlite3_free(q);
+        return rc != 0;
+    }
     while (pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
         const char *v = (const char *)pgplex_real_sqlite3_column_text(st, 0);
         if (v && strcmp(v, "ok")) {
@@ -186,8 +199,9 @@ void mig_make_shadow(const char *src, const char *dst, const pgx_schema *s)
     /* Triggers would write into FTS tables (needs Plex's tokenizer); indexes with ICU collations
      * must not be touched with a collation that may differ from Plex's. Drop both, empty the
      * tables, recreate them: on empty tables nothing is compared. */
-    jbuf recreate;
+    jbuf recreate, drops;
     jb_init(&recreate);
+    jb_init(&drops);
     sqlite3_stmt *st = NULL;
     pgplex_real_sqlite3_prepare_v2(db,
         "SELECT type, name, sql FROM sqlite_master WHERE (type = 'trigger' OR (type = 'index' AND sql IS NOT NULL AND "
@@ -197,11 +211,13 @@ void mig_make_shadow(const char *src, const char *dst, const pgx_schema *s)
         const char *name = (const char *)pgplex_real_sqlite3_column_text(st, 1);
         jb_puts(&recreate, (const char *)pgplex_real_sqlite3_column_text(st, 2));
         jb_puts(&recreate, ";\n");
-        char *q = sqlite3_mprintf("DROP %s \"%w\"", !strcmp(type, "trigger") ? "TRIGGER" : "INDEX", name);
-        mig_sqlite_exec(db, q);
+        char *q = sqlite3_mprintf("DROP %s \"%w\";\n", !strcmp(type, "trigger") ? "TRIGGER" : "INDEX", name);
+        jb_puts(&drops, q);
         sqlite3_free(q);
     }
-    pgplex_real_sqlite3_finalize(st);
+    pgplex_real_sqlite3_finalize(st);   /* sqlite_master cannot change while it is being read */
+    if (drops.len) mig_sqlite_exec(db, drops.p);
+    jb_free(&drops);
     pgplex_real_sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND "
                                        "(sql NOT LIKE 'CREATE VIRTUAL%' OR sql LIKE '%USING rtree%')", -1, &st, NULL);
     while (pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
@@ -212,15 +228,25 @@ void mig_make_shadow(const char *src, const char *dst, const pgx_schema *s)
         sqlite3_free(q);
     }
     pgplex_real_sqlite3_finalize(st);
-    if (recreate.len) mig_sqlite_exec(db, recreate.p);
-    jb_free(&recreate);
     mig_sqlite_exec(db, "COMMIT");
-    mig_sqlite_exec(db, "VACUUM");
+    mig_sqlite_exec(db, "VACUUM");   /* here: the collation indexes are gone, and -safe forbids it below */
+    pgplex_real_sqlite3_close(db);
+    /* Plex's SQLite knows its collations (naturalsort, icu_root): it recreates what was dropped */
+    if (recreate.len) mig_plex_sqlite(dst, recreate.p);
+    jb_free(&recreate);
+    db = mig_sqlite_open(dst, 1);
     if (mig_sqlite_check(db, 1)) mig_die("shadow %s fails quick_check", dst);
     pgplex_real_sqlite3_close(db);
 }
 
 void mig_plex_sqlite(const char *dbpath, const char *sql)
+{
+    int status = mig_plex_sqlite_rc(dbpath, sql, 0);
+    if (status) mig_die("Plex SQLite failed on %s (status %d)", dbpath, status);
+}
+
+/* Runs a script through "Plex SQLite"; returns its wait status (0 = success) */
+int mig_plex_sqlite_rc(const char *dbpath, const char *sql, int readonly)
 {
     const char *bin = g_opt.plex_sqlite ? g_opt.plex_sqlite : "/usr/lib/plexmediaserver/Plex SQLite";
     if (access(bin, X_OK)) mig_die("%s not found: run pgplex-migrate inside the Plex image (or pass --plex-sqlite)", bin);
@@ -235,7 +261,7 @@ void mig_plex_sqlite(const char *dbpath, const char *sql)
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 0, tmpl, O_RDONLY, 0);
     /* -safe: no .shell/.system/file dot-commands, whatever the schema text contains */
-    char *argv[] = {(char *)bin, "-safe", "-bail", (char *)dbpath, NULL};
+    char *argv[] = {(char *)bin, "-safe", "-bail", readonly ? "-readonly" : "-batch", (char *)dbpath, NULL};
     /* the child must never route to PostgreSQL, whatever file name it gets */
     size_t ne = 0;
     while (environ[ne]) ne++;
@@ -252,7 +278,7 @@ void mig_plex_sqlite(const char *dbpath, const char *sql)
     int status = 0;
     waitpid(pid, &status, 0);
     unlink(tmpl);
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) mig_die("Plex SQLite failed on %s (status %d)", dbpath, status);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : status ? status : 1;
 }
 
 /* Starts the Plex Media Server of this image on an empty data directory until it has created its
