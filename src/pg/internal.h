@@ -38,6 +38,7 @@ struct pgx_conn {
     char sqlstate[6];          /* SQLSTATE of the last PostgreSQL error, "sqlite" for local ones */
     int64_t changes, total_changes, last_rowid;
 
+    int extended;              /* sqlite3_extended_result_codes / SQLITE_OPEN_EXRESCODE */
     int busy_ms;
     int (*busy_cb)(void *, int);
     void *busy_arg;

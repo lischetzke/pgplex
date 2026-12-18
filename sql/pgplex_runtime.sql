@@ -12,8 +12,9 @@ SELECT pg_advisory_xact_lock(7106210590817264);
 CREATE SCHEMA IF NOT EXISTS pgplex;
 
 CREATE TABLE IF NOT EXISTS pgplex.meta (key text PRIMARY KEY, value text);
-CREATE TABLE IF NOT EXISTS pgplex.schema_objects (
-  type text NOT NULL, name text PRIMARY KEY, tbl_name text, sql text);
+-- sqlite_master of every data schema (library and blobs share object names): key (schema_name, name)
+CREATE TABLE IF NOT EXISTS pgplex.schema_objects (schema_name text NOT NULL DEFAULT current_schema(), type text NOT NULL,
+  name text NOT NULL, tbl_name text NOT NULL, sql text, PRIMARY KEY (schema_name, name));
 
 CREATE COLLATION IF NOT EXISTS pgplex.nocase (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
 CREATE COLLATION IF NOT EXISTS pgplex.icu_root (provider = icu, locale = 'und');

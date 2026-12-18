@@ -403,6 +403,7 @@ typedef struct tctx {
     int noqual;          /* DDL expressions: columns unqualified */
     int nsub;            /* generated alias counter */
     int depth;           /* res_expr() nesting: bounds every later walk of the same tree */
+    int sets_rowid;      /* INSERT/UPDATE writes the rowid column explicitly */
     char err[256];
     jmp_buf *jb;
 } tctx;

@@ -376,6 +376,41 @@ static void log_stmt(pgx_stmt *s, int rc, uint64_t us, int64_t rows)
     jb_free(&b);
 }
 
+/* An explicit rowid (table rebuilds in Plex's migrations copy ids) does not move the identity
+ * sequence; move it past the highest id, as SQLite's max(rowid)+1 would. */
+static void advance_rowid_seq(pgx_stmt *s)
+{
+    pgx_conn *c = s->c;
+    const pgx_table *t = c->schema_model && s->tr.table ? pgx_schema_table(c->schema_model, s->tr.table) : NULL;
+    if (!t || !t->rowid_col) return;
+    char *sid = PQescapeIdentifier(c->pg, c->schema, strlen(c->schema));
+    char *tid = PQescapeIdentifier(c->pg, t->name, strlen(t->name));
+    char *cid = PQescapeIdentifier(c->pg, t->rowid_col, strlen(t->rowid_col));
+    jbuf q;
+    jb_init(&q);
+    jb_printf(&q, "SELECT setval(x.s, x.m) FROM (SELECT pg_get_serial_sequence($1, $2) AS s, (SELECT max(%s) FROM %s.%s) AS m) x "
+                  "WHERE x.s IS NOT NULL AND x.m > COALESCE(pg_sequence_last_value(x.s::regclass), 0)", cid, sid, tid);
+    char *qual = NULL;
+    if (sid && tid) {
+        jbuf n;
+        jb_init(&n);
+        jb_printf(&n, "%s.%s", sid, tid);
+        qual = jb_take(&n);
+    }
+    const char *p[2] = {qual, t->rowid_col};
+    int sp = c->in_txn && pgx_exec_simple(c, "SAVEPOINT pgplex_q", "savepoint") == SQLITE_OK;
+    PGresult *r = qual ? PQexecParams(c->pg, q.p, 2, NULL, p, NULL, NULL, 0) : NULL;
+    int ok = PQresultStatus(r) == PGRES_TUPLES_OK;
+    if (!ok) PGLOG(PGL_ERROR, "pg", "advancing the id sequence of %s failed: %s", t->name, r ? PQresultErrorMessage(r) : "oom");
+    PQclear(r);
+    if (sp) pgx_exec_simple(c, ok ? "RELEASE SAVEPOINT pgplex_q" : "ROLLBACK TO SAVEPOINT pgplex_q; RELEASE SAVEPOINT pgplex_q", "savepoint");
+    free(qual);
+    jb_free(&q);
+    PQfreemem(sid);
+    PQfreemem(tid);
+    PQfreemem(cid);
+}
+
 static int exec_dml(pgx_stmt *s)
 {
     pgx_conn *c = s->c;
@@ -396,6 +431,7 @@ static int exec_dml(pgx_stmt *s)
     }
     uint64_t t0 = pgplex_now_us();
     PGresult *r = run_protected(s, &rc);
+    if (r && s->tr.sets_rowid) advance_rowid_seq(s);
     if (own_txn) {
         if (r) rc = pgx_txn_commit(c);
         else { int keep = c->err; char *m = c->errmsg ? strdup(c->errmsg) : NULL; pgx_txn_rollback(c); c->err = keep; if (m) { free(c->errmsg); c->errmsg = m; } }

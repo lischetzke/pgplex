@@ -81,6 +81,8 @@ static void test_ddl_and_rows(sqlite3 *db)
     }
     sqlite3_finalize(st);
     CHECK(one_int(db, "SELECT count(*) FROM metadata_items") == 3);
+    CHECK(one_int(db, "select last_insert_rowid()") == 3);   /* runs on the shadow, answered from PG */
+    CHECK(one_int(db, "select changes()") == 1);
     snprintf(q, sizeof q, "SELECT count(*) FROM \"%s\".metadata_items", schema);
     CHECK(pg_count(q) == 3);
 
@@ -104,6 +106,13 @@ static void test_ddl_and_rows(sqlite3 *db)
                    "ON CONFLICT(guid) DO UPDATE SET title = excluded.title") == SQLITE_OK);
     CHECK(one_int(db, "SELECT count(*) FROM metadata_items WHERE title = 'renamed'") == 1);
     CHECK(one_int(db, "SELECT count(*) FROM metadata_items") == 3);
+
+    /* explicit ids (Plex's table rebuilds copy them) must not make the next automatic id collide */
+    CHECK(exec(db, "INSERT INTO metadata_items (id, guid) VALUES (100, 'plex://explicit')") == SQLITE_OK);
+    CHECK(exec(db, "INSERT INTO metadata_items (guid) VALUES ('plex://after-explicit')") == SQLITE_OK);
+    CHECK(sqlite3_last_insert_rowid(db) == 101);
+    CHECK(exec(db, "DELETE FROM metadata_items WHERE id >= 100") == SQLITE_OK);
+    CHECK(sqlite3_changes(db) == 2);
 }
 
 static void test_transactions(sqlite3 *db)

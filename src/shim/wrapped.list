@@ -56,3 +56,4 @@ sqlite3_set_last_insert_rowid
 sqlite3_interrupt
 sqlite3_busy_timeout
 sqlite3_busy_handler
+sqlite3_extended_result_codes

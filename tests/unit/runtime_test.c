@@ -956,7 +956,7 @@ int main(void)
     PGresult *r = PQexec(pg, "SELECT value FROM pgplex.meta WHERE key = 'runtime_version'");
     CHECK(PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 && atoi(PQgetvalue(r, 0, 0)) > 0);
     PQclear(r);
-    CHECK(pg_ok(pg, "INSERT INTO pgplex.schema_objects VALUES ('table', 't', 't', 'CREATE TABLE t(a)')"));
+    CHECK(pg_ok(pg, "INSERT INTO pgplex.schema_objects (type, name, tbl_name, sql) VALUES ('table', 't', 't', 'CREATE TABLE t(a)')"));
     CHECK(pg_ok(pg, "SET search_path = public, pgplex"));
 
     check_resolution(pg);

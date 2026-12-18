@@ -127,7 +127,10 @@ int pgx_translate(const pgx_schema *s, const char *sql, int nbytes, const pgx_tr
         out->kind = st->type == S_SELECT ? PGX_K_SELECT : st->type == S_INSERT ? PGX_K_INSERT
                   : st->type == S_UPDATE ? PGX_K_UPDATE : PGX_K_DELETE;
         route_dml(c, st, out);
-        if (out->route == PGX_ROUTE_PG) out->rowid_col = tr_emit(c, st);
+        if (out->route == PGX_ROUTE_PG) {
+            out->rowid_col = tr_emit(c, st);
+            out->sets_rowid = c->sets_rowid;
+        }
         emit = 1;
         break;
     default:   /* DDL */

@@ -449,6 +449,10 @@ static void conn_free(void *p)
     free(c);
 }
 
+static void fn_last_rowid(sqlite3_context *x, int n, sqlite3_value **v) { sqlite3_result_int64(x, ((pgx_conn *)sqlite3_user_data(x))->last_rowid); }
+static void fn_changes(sqlite3_context *x, int n, sqlite3_value **v) { sqlite3_result_int64(x, ((pgx_conn *)sqlite3_user_data(x))->changes); }
+static void fn_total_changes(sqlite3_context *x, int n, sqlite3_value **v) { sqlite3_result_int64(x, ((pgx_conn *)sqlite3_user_data(x))->total_changes); }
+
 int pgx_conn_attach(sqlite3 *shadow, int which, char **err)
 {
     const pgplex_config *cfg = pgplex_cfg();
@@ -482,6 +486,11 @@ int pgx_conn_attach(sqlite3 *shadow, int which, char **err)
         return rc == SQLITE_NOMEM ? rc : SQLITE_CANTOPEN;
     }
     sqlite3_set_clientdata(shadow, CLIENTDATA_KEY, c, conn_free);
+    /* `SELECT last_insert_rowid()` and friends have no table, so they run on the shadow: answer
+     * them from the PostgreSQL side (application functions take precedence over built-ins) */
+    pgplex_real_sqlite3_create_function_v2(shadow, "last_insert_rowid", 0, SQLITE_UTF8, c, fn_last_rowid, NULL, NULL, NULL);
+    pgplex_real_sqlite3_create_function_v2(shadow, "changes", 0, SQLITE_UTF8, c, fn_changes, NULL, NULL, NULL);
+    pgplex_real_sqlite3_create_function_v2(shadow, "total_changes", 0, SQLITE_UTF8, c, fn_total_changes, NULL, NULL, NULL);
     return SQLITE_OK;
 }
 
@@ -508,6 +517,8 @@ int64_t pgx_conn_total_changes(pgx_conn *c) { return c->total_changes; }
 int64_t pgx_conn_last_rowid(pgx_conn *c) { return c->last_rowid; }
 void pgx_conn_set_last_rowid(pgx_conn *c, int64_t v) { c->last_rowid = v; }
 int pgx_conn_in_txn(pgx_conn *c) { return c->in_txn; }
+void pgx_conn_set_extended(pgx_conn *c, int on) { c->extended = on; }
+int pgx_conn_mask(pgx_conn *c, int rc) { return c->extended ? rc : rc & 0xff; }
 void pgx_conn_busy_timeout(pgx_conn *c, int ms) { c->busy_ms = ms; c->busy_cb = NULL; }
 void pgx_conn_busy_handler(pgx_conn *c, int (*h)(void *, int), void *arg) { c->busy_cb = h; c->busy_arg = arg; c->busy_ms = 0; }
 
@@ -558,7 +569,8 @@ int pgx_take_writer_lock(pgx_conn *c)
             PQclear(r);
             int keep = c->err;
             char *msg = c->errmsg ? strdup(c->errmsg) : NULL;
-            pgx_exec_simple(c, "ROLLBACK TO SAVEPOINT pgplex_l; RELEASE SAVEPOINT pgplex_l", "lock savepoint");
+            if (pgx_exec_simple(c, "ROLLBACK TO SAVEPOINT pgplex_l; RELEASE SAVEPOINT pgplex_l", "lock savepoint") == SQLITE_OK)
+                c->txn_failed = 0;
             c->err = keep;
             if (msg) { free(c->errmsg); c->errmsg = msg; }
             if (rc == SQLITE_BUSY) pgx_set_error(c, SQLITE_BUSY, "database is locked");
@@ -595,6 +607,7 @@ int pgx_txn_begin(pgx_conn *c, int mode)
         if (rc) {
             pgx_exec_simple(c, "ROLLBACK", "rollback after lock failure");
             c->in_txn = 0;
+            c->txn_failed = 0;
             pgx_metric_gauge_txns(-1);
             c->have_lock = 0;
             pgx_set_error(c, rc, "%s", rc == SQLITE_BUSY ? "database is locked" : c->errmsg);

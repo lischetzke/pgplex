@@ -2,6 +2,7 @@
  * and PostgreSQL 18 prepares the result against the translated Plex schema and the runtime stubs.
  * Needs PGPLEX_TEST_PG (tools/test-pg.sh); creates and drops its own database translate_test.
  * SPDX-License-Identifier: LGPL-3.0-only */
+extern const char pgplex_sql_pgplex_runtime[];
 #include <libpq-fe.h>
 #include <time.h>
 #include "test.h"
@@ -242,9 +243,8 @@ int main(void)
     conn = PQconnectdbParams(kw, vals, 1);
     if (PQstatus(conn) != CONNECTION_OK) { fprintf(stderr, "connect: %s", PQerrorMessage(conn)); return 1; }
     must("SET client_min_messages = warning");
-    char *stubs = slurp("tests/translate/runtime_stubs.sql");
-    must(stubs);
-    free(stubs);
+    /* the real runtime: every function the translator emits must resolve against it */
+    must(pgplex_sql_pgplex_runtime);
     must("CREATE SCHEMA plex");
     must("SET search_path = plex, pgplex");
 

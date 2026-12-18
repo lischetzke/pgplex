@@ -34,6 +34,9 @@ int pgx_conn_in_txn(pgx_conn *c);
 void pgx_conn_busy_timeout(pgx_conn *c, int ms);
 void pgx_conn_busy_handler(pgx_conn *c, int (*h)(void *, int), void *arg);
 void pgx_conn_interrupt(pgx_conn *c);
+/* SQLite masks result codes to the primary code unless extended codes are on for the handle */
+void pgx_conn_set_extended(pgx_conn *c, int on);
+int pgx_conn_mask(pgx_conn *c, int rc);
 
 /* Statements. pgx_prepare is called after the shadow prepare succeeded; it may replace
  * nothing but decides how the statement runs. Returns SQLITE_OK or an error (the caller then

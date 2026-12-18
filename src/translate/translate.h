@@ -81,6 +81,8 @@ typedef struct {
     int n_sqlite_params;     /* highest SQLite parameter index used, matches sqlite3_bind_parameter_count */
 
     int rowid_col;           /* >= 0: 0-based result column carrying the inserted rowid (hidden from Plex) */
+    int sets_rowid;          /* writes table's rowid column with explicit values: an identity sequence
+                              * does not follow those, the engine advances it afterwards */
     char *table;             /* INSERT/UPDATE/DELETE target or DDL object, NULL otherwise */
     char **pg_tables;        /* NULL-terminated: PostgreSQL tables read or written (for MIXED: the ones to expose) */
     char *savepoint;         /* SAVEPOINT/RELEASE/ROLLBACK TO name */

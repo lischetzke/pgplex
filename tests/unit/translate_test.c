@@ -211,6 +211,8 @@ static void test_rules(void)
     CHECK_STR(T("SELECT CAST(title AS INTEGER), CAST(n AS REAL), CAST(n AS TEXT), CAST(title AS BLOB), CAST(title AS NUMERIC), CAST(r AS INT) FROM t"),
               "SELECT sqlite_cast_int(\"t\".\"title\"), (\"t\".\"n\")::double precision, (\"t\".\"n\")::text, sqlite_cast_blob(\"t\".\"title\"), "
               "sqlite_cast_numeric(\"t\".\"title\"), sqlite_cast_int(\"t\".\"r\") FROM \"t\"");
+    /* REAL to TEXT keeps SQLite's spelling (1.0, not PG's 1) */
+    CHECK_STR(T("SELECT CAST(r AS TEXT) FROM t"), "SELECT sqlite_text(\"t\".\"r\") FROM \"t\"");
     /* collations */
     CHECK_STR(T("SELECT 1 FROM t ORDER BY title COLLATE NOCASE, title COLLATE BINARY DESC, title COLLATE icu_root, title COLLATE naturalsort, title COLLATE RTRIM"),
               "SELECT 1 FROM \"t\" ORDER BY \"t\".\"title\" COLLATE pgplex.nocase NULLS FIRST, \"t\".\"title\" COLLATE \"C\" DESC NULLS LAST, "

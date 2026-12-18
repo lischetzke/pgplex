@@ -104,6 +104,7 @@ int sqlite3_open_v2(const char *filename, sqlite3 **ppDb, int flags, const char 
             free(err);
             return arc;
         }
+        if (flags & SQLITE_OPEN_EXRESCODE) pgx_conn_set_extended(pgx_conn_of(*ppDb), 1);
     }
     return rc;
 }
@@ -167,7 +168,7 @@ int sqlite3_prepare(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppS
 int sqlite3_step(sqlite3_stmt *s)
 {
     pgx_stmt *p = pgx_stmt_of(s);
-    if (p) return pgx_step(p);
+    if (p) return pgx_conn_mask(pgx_conn_of(sqlite3_db_handle(s)), pgx_step(p));
     pgx_conn *c = pgx_conn_of(sqlite3_db_handle(s));
     if (c) pgx_conn_clear_error(c);
     int rc = pgplex_real_sqlite3_step(s);
@@ -181,7 +182,7 @@ int sqlite3_reset(sqlite3_stmt *s)
     if (p) {
         int rc = pgx_reset(p);
         pgplex_real_sqlite3_reset(s);
-        return rc;
+        return pgx_conn_mask(pgx_conn_of(sqlite3_db_handle(s)), rc);
     }
     pgx_trace_reset(s, 0);
     return pgplex_real_sqlite3_reset(s);
@@ -191,10 +192,11 @@ int sqlite3_finalize(sqlite3_stmt *s)
 {
     pgx_stmt *p = pgx_stmt_of(s);
     if (p) {
+        pgx_conn *c = pgx_conn_of(sqlite3_db_handle(s));
         int rc = pgx_reset(p);
         pgx_finalize(p);
         pgplex_real_sqlite3_finalize(s);
-        return rc;
+        return pgx_conn_mask(c, rc);
     }
     pgx_trace_reset(s, 1);
     return pgplex_real_sqlite3_finalize(s);
@@ -360,7 +362,14 @@ int sqlite3_stmt_busy(sqlite3_stmt *s) { COL(pgplex_real_sqlite3_stmt_busy(s), p
     return realcall;
 
 const char *sqlite3_errmsg(sqlite3 *db) { CONN_OR_REAL(pgplex_real_sqlite3_errmsg(db), pgx_conn_errmsg(c)) }
-int sqlite3_errcode(sqlite3 *db) { CONN_OR_REAL(pgplex_real_sqlite3_errcode(db), pgx_conn_errcode(c) & 0xff) }
+int sqlite3_errcode(sqlite3 *db) { CONN_OR_REAL(pgplex_real_sqlite3_errcode(db), pgx_conn_mask(c, pgx_conn_errcode(c))) }
+
+int sqlite3_extended_result_codes(sqlite3 *db, int onoff)
+{
+    pgx_conn *c = pgx_conn_of(db);
+    if (c) pgx_conn_set_extended(c, onoff != 0);
+    return pgplex_real_sqlite3_extended_result_codes(db, onoff);
+}
 int sqlite3_extended_errcode(sqlite3 *db) { CONN_OR_REAL(pgplex_real_sqlite3_extended_errcode(db), pgx_conn_errcode(c)) }
 int sqlite3_error_offset(sqlite3 *db) { CONN_OR_REAL(pgplex_real_sqlite3_error_offset(db), -1) }
 

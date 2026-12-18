@@ -599,9 +599,10 @@ static int emit_cast(tctx *c, expr *e)
         break;
     case 't':
         if (s == T_TEXT) return E(c, e->a, T_ANY);
-        P(c, "(");
+        /* PG's float8/bytea text output differs from SQLite's (1.0 -> '1', blobs -> '\x..') */
+        P(c, s == T_REAL || s == T_BLOB ? "sqlite_text(" : "(");
         EX(c, e->a, s == T_BOOL ? T_INT : T_ANY, 0);
-        P(c, ")::text");
+        P(c, s == T_REAL || s == T_BLOB ? ")" : ")::text");
         return L_ATOM;
     case 'b':
         if (s == T_BLOB) return E(c, e->a, T_ANY);
@@ -786,9 +787,9 @@ static int E(tctx *c, expr *e, int want)
     case T_TEXT:
         if (s == T_INT || s == T_REAL) {
             if (e->kind == E_INT && e->ty == T_INT) { P(c, "'"); emit_number(c, e->z, e->n, 0); P(c, "'"); return L_ATOM; }
-            P(c, "(");
+            P(c, s == T_REAL ? "sqlite_text(" : "(");
             raw(c, e, T_ANY, 0);
-            P(c, ")::text");
+            P(c, s == T_REAL ? ")" : ")::text");
             return L_ATOM;
         }
         break;
@@ -1233,6 +1234,7 @@ static void emit_set(tctx *c, const tbl *t, const char **cols, int *multi, expr 
         const char *pg = cols[i];
         int ci = target_col(t, cols[i], &pg);
         if (ci == -2) terr(c, "no such column: %s", cols[i]);
+        if (t->pub.rowid_col && ci_eq(pg, t->pub.rowid_col)) c->sets_rowid = 1;
         if (!first) P(c, ", ");
         first = 0;
         I(c, pg);
@@ -1279,6 +1281,7 @@ static void emit_insert(tctx *c, stmt *st, int *rowid_out)
         int ci = target_col(t, cols[i], &pgc[i]);
         if (ci == -2) terr(c, "table %s has no column named %s", t->pub.name, cols[i]);
         tgt[i] = col_target(t, ci);
+        if (t->pub.rowid_col && ci_eq(pgc[i], t->pub.rowid_col)) c->sets_rowid = 1;
     }
     if (st->nrows && st->nvcols != n) terr(c, "%d values for %d columns", st->nvcols, n);
     if (st->sel && st->sel->ncols >= 0 && st->sel->ncols != n) terr(c, "%d values for %d columns", st->sel->ncols, n);
