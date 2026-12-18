@@ -1,0 +1,61 @@
+name: ci
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: pgplex-ci
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build library and pgplex-migrate (includes the ABI check)
+        run: ./build.sh
+      - name: Unit tests
+        env:
+          PGPLEX_TEST_PG: host=127.0.0.1 port=5432 user=postgres password=pgplex-ci dbname=postgres
+          PGPLEX_DEV_NETWORK: host
+        run: tools/dev.sh make test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pgplex-dist
+          path: dist/
+  image:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgplex-dist
+          path: dist/
+      - run: chmod +x dist/pgplex-migrate
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        run: |
+          set -a; . third_party/versions.env; set +a
+          img=ghcr.io/${GITHUB_REPOSITORY,,}
+          ver=${GITHUB_REF_NAME}
+          tags="-t $img:$PLEX_VERSION-$ver"
+          case $GITHUB_REF in refs/tags/v*) tags="$tags -t $img:$PLEX_VERSION -t $img:latest" ;; esac
+          docker build -f docker/image.Dockerfile --build-arg PLEX_IMAGE="${PLEX_IMAGE%%:*}" \
+            --build-arg PLEX_IMAGE_DIGEST="$PLEX_IMAGE_DIGEST" --build-arg PLEX_VERSION="$PLEX_VERSION" \
+            --build-arg PGPLEX_VERSION="$ver" $tags .
+          docker push --all-tags "$img"

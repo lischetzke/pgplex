@@ -8,3 +8,9 @@
 !scripts/
 !schema/
 !sql/
+!dist/libsqlite3.so
+!dist/pgplex-migrate
+!COPYING
+!COPYING.LESSER
+!THIRD_PARTY.md
+!README.md
