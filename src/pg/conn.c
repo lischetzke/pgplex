@@ -284,6 +284,15 @@ static char *shadow_select(const pgx_table *t, int *with_rowid)
     jb_puts(&b, *with_rowid ? (fts ? "SELECT docid" : "SELECT rowid") : "SELECT NULL");
     for (int i = 0; i < t->ncols; i++) {
         char *q = fts ? sqlite3_mprintf(", \"c%d%w\"", i, t->cols[i].name) : sqlite3_mprintf(", \"%w\"", t->cols[i].name);
+        if (!fts && !strcmp(t->cols[i].pg_type, "bigint")) {
+            /* the template predates Plex's conversions: 't'/'f' booleans and local-time datetime text
+             * become what Plex's own migrations make of them (strftime('%s', x, 'utc'))
+             * shortcut: 'utc' is what Plex uses for created_at/updated_at; enough for the template rows */
+            sqlite3_free(q);
+            q = sqlite3_mprintf(", CASE WHEN typeof(\"%w\") <> 'text' THEN \"%w\" WHEN \"%w\" IN ('t', 'true') THEN 1 "
+                                "WHEN \"%w\" IN ('f', 'false') THEN 0 ELSE coalesce(CAST(strftime('%%s', \"%w\", 'utc') AS INTEGER), \"%w\") END",
+                                t->cols[i].name, t->cols[i].name, t->cols[i].name, t->cols[i].name, t->cols[i].name, t->cols[i].name);
+        }
         jb_puts(&b, q);
         sqlite3_free(q);
     }

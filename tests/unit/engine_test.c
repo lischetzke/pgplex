@@ -159,10 +159,10 @@ static void make_template(const char *path)
     snprintf(tmp, sizeof tmp, "%s/template.db", dir);
     CHECK(sqlite3_open(tmp, &t) == SQLITE_OK);
     CHECK(exec(t, "CREATE TABLE \"blobs\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"blob_type\" integer, "
-                  "\"linked_id\" integer, \"blob\" blob);"
+                  "\"linked_id\" integer, \"blob\" blob, \"created_at\" datetime, \"seen\" boolean);"
                   "CREATE TABLE \"schema_migrations\" (\"version\" varchar(255) NOT NULL);"
                   "INSERT INTO schema_migrations VALUES ('20240101'), ('20240102');"
-                  "INSERT INTO blobs (id, blob_type, blob) VALUES (7, 3, x'00ff10')") == SQLITE_OK);
+                  "INSERT INTO blobs (id, blob_type, blob, created_at, seen) VALUES (7, 3, x'00ff10', '1970-01-02 00:00:00', 't')") == SQLITE_OK);
     sqlite3_close(t);
     CHECK(rename(tmp, path) == 0);
 }
@@ -171,6 +171,8 @@ static void test_blobs(sqlite3 *db)
 {
     CHECK(one_int(db, "SELECT count(*) FROM schema_migrations") == 2);
     CHECK(one_int(db, "SELECT length(blob) FROM blobs WHERE id = 7") == 3);
+    CHECK(one_int(db, "SELECT seen FROM blobs WHERE id = 7") == 1);
+    CHECK(one_int(db, "SELECT created_at FROM blobs WHERE id = 7") == 86400);   /* TZ unset in the test: UTC */
     CHECK(exec(db, "DELETE FROM blobs") == SQLITE_OK);
     unsigned char data[3000];
     for (size_t i = 0; i < sizeof data; i++) data[i] = (unsigned char)(i * 7);   /* contains NUL bytes */
