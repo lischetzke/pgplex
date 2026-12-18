@@ -1,0 +1,3 @@
+# Corpus statements that legitimately cannot work in PostgreSQL. One per line: reason<TAB>exact SQL.
+table dropped by a later Plex migration (not in the final schema)	update library_timeline_entries set updated_at = iif(typeof(updated_at) in ('integer', 'real'), updated_at, strftime('%s', updated_at, 'utc'))
+table dropped by a later Plex migration (not in the final schema)	update media_metadata_mappings set created_at = iif(typeof(created_at) in ('integer', 'real'), created_at, strftime('%s', created_at, 'utc')),updated_at = iif(typeof(updated_at) in ('integer', 'real'), updated_at, strftime('%s', updated_at, 'utc'))

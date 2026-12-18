@@ -73,7 +73,8 @@ typedef struct {
     int is_write;            /* modifies PostgreSQL data or schema */
 
     /* PostgreSQL statement(s). For DDL this may be several statements separated by ";\n" and
-     * has no parameters (run with the simple query protocol). NULL for PGX_ROUTE_LOCAL. */
+     * has no parameters (run with the simple query protocol). NULL for PGX_ROUTE_LOCAL and
+     * PGX_ROUTE_MIXED (the original SQL runs on the shadow; pg_tables names what it reads). */
     char *pg_sql;
     int n_pg_params;
     int *param_map;          /* [n_pg_params]: $k+1 takes the value of SQLite parameter param_map[k] (1-based) */
