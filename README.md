@@ -25,7 +25,10 @@ PostgreSQL and run there.
    Each release is built for one Plex version. Use `VERSION=docker` and never `VERSION=latest`:
    a Plex update that pgplex was not built for can break it.
 2. Stop Plex and move the existing databases: `scripts/migrate-sqlite-to-pgplex.sh` (see
-   [Migration](#migration)).
+   [Migration](#migration)). A new server needs no migration: on its first start Plex copies its
+   small starter database, and pgplex imports those rows into PostgreSQL by itself. A file with
+   more than 10,000 rows is never imported automatically; Plex then refuses to start until it has
+   been migrated.
 3. Add the mount and the connection settings:
 
 ```yaml
