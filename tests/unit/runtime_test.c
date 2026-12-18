@@ -7,12 +7,12 @@
 #include <libpq-fe.h>
 #include <math.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "sqlite3.h"
 
 extern const char pgplex_sql_pgplex_runtime[];
 
-#define DBNAME "runtime_test"
 
 typedef struct {
     int type; /* SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_BLOB, SQLITE_NULL */
@@ -232,6 +232,11 @@ static const tcase cases[] = {
     {"printf('ab%')", "sqlite_printf('ab%')"},
     {"printf(NULL, 1)", "sqlite_printf(NULL, '1')"},
     {"format('%s-%d', 'x', 7)", "sqlite_format('%s-%d', 'x', sqlite_text(7))"},
+    /* REAL arguments in sqlite_text() form: '1.0e+20', 'Inf' */
+    {"printf('%d|%d', 1e15, 1e20)", "sqlite_printf('%d|%d', sqlite_text(1e15::float8), sqlite_text(1e20::float8))"},
+    {"printf('%d|%d|%x', -1e20, 2.5e17, 1e16)", "sqlite_printf('%d|%d|%x', sqlite_text(-1e20::float8), sqlite_text(2.5e17::float8), sqlite_text(1e16::float8))"},
+    {"printf('%d|%d', 1e400, -1e400)", "sqlite_printf('%d|%d', sqlite_text('Infinity'::float8), sqlite_text('-Infinity'::float8))"},
+    {"printf('%f|%e|%g|%5.1f', 1e400, -1e400, 1e400, -1e400)", "sqlite_printf('%f|%e|%g|%5.1f', sqlite_text('Infinity'::float8), sqlite_text('-Infinity'::float8), sqlite_text('Infinity'::float8), sqlite_text('-Infinity'::float8))"},
     /* real -> text (CAST AS TEXT) */
     {"CAST(0.1 AS TEXT)", "sqlite_text(0.1::float8)"},
     {"CAST(1.0/3 AS TEXT)", "sqlite_text(1.0::float8/3)"},
@@ -415,6 +420,13 @@ static const tcase cases[] = {
     {"strftime('%e|%k|%l|%I|%p|%P', '2024-03-05 00:07:00')", "sqlite_strftime('%e|%k|%l|%I|%p|%P', '2024-03-05 00:07:00')"},
     {"strftime('%l|%I|%p|%R|%T|%F|%%', '2024-03-05 15:07:09')", "sqlite_strftime('%l|%I|%p|%R|%T|%F|%%', '2024-03-05 15:07:09')"},
     {"strftime('%Q', '2024-03-05')", "sqlite_strftime('%Q', '2024-03-05')"},
+    /* years below 1000 and BC: C's %04d / %02d, not a cut */
+    {"strftime('%Y|%F|%G|%g', 0)", "sqlite_strftime('%Y|%F|%G|%g', 0)"},
+    {"strftime('%Y|%F|%G|%g', 86400)", "sqlite_strftime('%Y|%F|%G|%g', 86400)"},
+    {"strftime('%Y|%F|%G|%g', '-0044-03-15')", "sqlite_strftime('%Y|%F|%G|%g', '-0044-03-15')"},
+    {"strftime('%Y|%F|%G|%g', '0000-01-01')", "sqlite_strftime('%Y|%F|%G|%g', '0000-01-01')"},
+    {"strftime('%Y|%F|%G|%g', '0099-06-01')", "sqlite_strftime('%Y|%F|%G|%g', '0099-06-01')"},
+    {"date(0) || ' ' || datetime(86400)", "sqlite_date(0) || ' ' || sqlite_datetime(86400)"},
     {"strftime('%s', '2024-01-01 00:00:00', 'utc')", "sqlite_strftime('%s', '2024-01-01 00:00:00', 'utc')"},
     {"strftime('%s', 1700000000, 'utc')", "sqlite_strftime('%s', 1700000000, 'utc')"},
     {"strftime('%s', '1700000000', 'unixepoch')", "sqlite_strftime('%s', '1700000000', 'unixepoch')"},
@@ -485,6 +497,8 @@ static const tcase cases[] = {
     {"CAST(json_extract('{\"c\":1e2}', '$.c') AS TEXT)", "sqlite_json_extract('{\"c\":1e2}', '$.c')"},
     {"CAST(json_extract('{\"c\":-0}', '$.c') AS TEXT)", "sqlite_json_extract('{\"c\":-0}', '$.c')"},
     {"CAST(json_extract('{\"c\":12345678901234567890}', '$.c') AS TEXT)", "sqlite_json_extract('{\"c\":12345678901234567890}', '$.c')"},
+    {"CAST(json_extract('{\"c\":1e400}', '$.c') AS TEXT)", "sqlite_json_extract('{\"c\":1e400}', '$.c')"},
+    {"CAST(json_extract('{\"c\":-1e-400}', '$.c') AS TEXT)", "sqlite_json_extract('{\"c\":-1e-400}', '$.c')"},
     {"CAST(json_extract('{\"d\":true,\"e\":false}', '$.d') AS TEXT)", "sqlite_json_extract('{\"d\":true,\"e\":false}', '$.d')"},
     {"CAST(json_extract('{\"d\":true,\"e\":false}', '$.e') AS TEXT)", "sqlite_json_extract('{\"d\":true,\"e\":false}', '$.e')"},
     {"json_extract('{\"e\":null}', '$.e')", "sqlite_json_extract('{\"e\":null}', '$.e')"},
@@ -586,7 +600,8 @@ static const struct {
     {4, "pikachu detective"}, {5, "alesund"}, {5, "stra\xc3\x9f" "e"}, {6, "2049"}, {6, "world"},
     {6, "hello world"}, {6, "\"hello world\""}, {6, "hello-world"}, {6, "204*"},
     {7, "\xce\xb3\xcf\x81\xce\xac\xce\xbc\xce\xbc\xce\xb1\xcf\x84\xce\xb1"}, {8, "motley crue"},
-    {8, "feelgood"}, {8, "dr"}, {1, "pikachu"}, {2, "fox"},
+    {8, "feelgood"}, {8, "dr"}, {1, "pikachu"}, {2, "fox"}, {1, "quick NEAR fox"}, {1, "quick NEAR/1 fox"},
+    {1, "fox NEAR quick"}, {1, "quick NEAR cat"}, {1, "quick near fox"},
 };
 
 /* s as an SQL string literal; out has room for 2 * strlen(s) + 3 */
@@ -842,6 +857,64 @@ static void check_resolution(PGconn *pg)
     fprintf(stderr, "overload resolution: %d calls\n", n);
 }
 
+/* Plex has COLLATE NOCASE columns (tags.tag, metadata_items.title_sort): the runtime must work,
+ * with binary semantics, on arguments of the nondeterministic collation pgplex.nocase. "@" is the
+ * value; the result is compared as text. */
+static void check_nocase(PGconn *pg)
+{
+    static const struct {
+        const char *tmpl, *val, *want;
+    } c[] = {
+        {"sqlite_truthy(@)", "'abc'", "false"},
+        {"sqlite_truthy(@)", "' 0.5x'", "true"},
+        {"sqlite_instr(@, 'B')", "'abc'", "0"},
+        {"sqlite_cast_int(@)", "'12x'", "12"},
+        {"sqlite_cast_real(@)", "'1.5x'", "1.5"},
+        {"sqlite_cast_numeric(@)", "' 7 '", "7"},
+        {"sqlite_div(@, '2')", "'7'", "3"},
+        {"sqlite_mod(@, 4)", "'7'", "3"},
+        {"sqlite_round(@)", "'2.5'", "3"},
+        {"sqlite_unhex(@)", "'6162'", "\\x6162"},
+        {"sqlite_unhex(@, ' ')", "'61 62'", "\\x6162"},
+        {"sqlite_printf(@, '255', '255', 'a''b')", "'%x|%X|%q'", "ff|FF|a''b"},
+        {"sqlite_printf('%s|%d', @, @)", "'12abc'", "12abc|12"},
+        {"sqlite_like('A%', @)", "'abc'", "true"},
+        {"sqlite_like('a\\%', @, '\\')", "'a%'", "true"},
+        {"sqlite_glob('a*', @)", "'ABC'", "false"},
+        {"sqlite_datetime(@, '+1 day')", "'2024-01-01 10:00:00'", "2024-01-02 10:00:00"},
+        {"sqlite_strftime(@, '2024-01-02 03:04:05')", "'%m %M'", "01 04"},
+        {"sqlite_date('2024-01-01', @)", "'+1 MONTH'", "2024-02-01"},
+        {"sqlite_json_extract(@, '$.a')", "'{\"a\":1}'", "1"},
+        {"sqlite_json_arrow2('{\"a\":\"x\"}', @)", "'a'", "x"},
+        {"sqlite_json_type(@)", "'[1]'", "array"},
+        {"sqlite_levenshtein(@, 'A')", "'a'", "1"},
+        {"sqlite_editdist3(@, 'A')", "'a'", "150"},
+        {"sqlite_fts_match(@, 'quick fox')", "'The Quick Fox'", "true"},
+        {"sqlite_fts_match('The Quick Fox', @)", "'quick or cat'", "false"},
+        {"sqlite_max(@, 'B')", "'a'", "a"},
+        {"(SELECT sqlite_group_concat(x, @) FROM (VALUES ('a'), ('b')) v(x))", "'-'", "a-b"},
+    };
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        char expr[512], sql[1024], *o = expr;
+        for (const char *t = c[i].tmpl; *t; t++) {
+            if (*t == '@') o += sprintf(o, "nc.n");
+            else *o++ = *t;
+        }
+        *o = 0;
+        snprintf(sql, sizeof sql, "SELECT (%s)::text COLLATE \"C\" FROM (SELECT %s COLLATE pgplex.nocase AS n) nc", expr,
+                 c[i].val);
+        PGresult *r = PQexec(pg, sql);
+        if (PQresultStatus(r) != PGRES_TUPLES_OK) {
+            t_run++;
+            t_failed++;
+            fprintf(stderr, "nocase: %s\n  %s", sql, PQresultErrorMessage(r));
+        } else {
+            CHECK_STR(PQgetisnull(r, 0, 0) ? NULL : PQgetvalue(r, 0, 0), c[i].want);
+        }
+        PQclear(r);
+    }
+}
+
 static double now_ms(void)
 {
     struct timespec ts;
@@ -865,11 +938,16 @@ int main(void)
         fprintf(stderr, "PGPLEX_TEST_PG not set: skipped\n");
         return 0;
     }
+    /* one database per process: other runs may use the same server at the same time */
+    char dbname[64], sql[256];
+    snprintf(dbname, sizeof dbname, "runtime_test_%ld", (long)getpid());
     PGconn *admin = pg_open(conninfo, NULL);
     if (!admin) return 1;
-    CHECK(pg_ok(admin, "DROP DATABASE IF EXISTS " DBNAME));
-    CHECK(pg_ok(admin, "CREATE DATABASE " DBNAME " TEMPLATE template0 ENCODING 'UTF8'"));
-    PGconn *pg = pg_open(conninfo, DBNAME);
+    snprintf(sql, sizeof sql, "DROP DATABASE IF EXISTS %s", dbname);
+    CHECK(pg_ok(admin, sql));
+    snprintf(sql, sizeof sql, "CREATE DATABASE %s TEMPLATE template0 ENCODING 'UTF8'", dbname);
+    CHECK(pg_ok(admin, sql));
+    PGconn *pg = pg_open(conninfo, dbname);
     if (!pg) return 1;
 
     /* installed twice: the second run must be a no-op that succeeds */
@@ -882,6 +960,16 @@ int main(void)
     CHECK(pg_ok(pg, "SET search_path = public, pgplex"));
 
     check_resolution(pg);
+    check_nocase(pg);
+
+    /* group_concat(x) must be linear: the text-state version needed minutes here */
+    CHECK(pg_ok(pg, "SET statement_timeout = '20s'"));
+    r = PQexec(pg, "SELECT sqlite_group_concat(g) = string_agg(g::text, ','), "
+                   "sqlite_group_concat(g::text) = string_agg(g::text, ',') FROM generate_series(1::bigint, 200000) g");
+    CHECK(PQresultStatus(r) == PGRES_TUPLES_OK && !strcmp(PQgetvalue(r, 0, 0), "t") && !strcmp(PQgetvalue(r, 0, 1), "t"));
+    if (PQresultStatus(r) != PGRES_TUPLES_OK) fprintf(stderr, "group_concat: %s", PQresultErrorMessage(r));
+    PQclear(r);
+    CHECK(pg_ok(pg, "RESET statement_timeout"));
 
     sqlite3 *db;
     CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK);
@@ -932,7 +1020,8 @@ int main(void)
           "SELECT sum(strpos('abcdefgh' || g, '9')) FROM generate_series(1, 100000) g");
 
     PQfinish(pg);
-    CHECK(pg_ok(admin, "DROP DATABASE " DBNAME));
+    snprintf(sql, sizeof sql, "DROP DATABASE %s", dbname);
+    CHECK(pg_ok(admin, sql));
     PQfinish(admin);
     TEST_DONE();
 }

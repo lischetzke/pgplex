@@ -37,7 +37,7 @@ CREATE OR REPLACE FUNCTION pgplex._real(t text) RETURNS double precision
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE m text[]; mant numeric; ex int; mag int; neg boolean;
 BEGIN
-  m := regexp_match(t, '^[ \t\n\v\f\r]*([+-]?(?:\d+\.?\d*|\.\d+))(?:[eE]([+-]?\d+))?');
+  m := regexp_match(t COLLATE "C", '^[ \t\n\v\f\r]*([+-]?(?:\d+\.?\d*|\.\d+))(?:[eE]([+-]?\d+))?');
   IF m IS NULL THEN RETURN 0.0; END IF;
   IF m[2] IS NULL AND length(m[1]) < 300 THEN RETURN m[1]::double precision; END IF;
   -- float8in raises errors on overflow/underflow where SQLite yields Inf/0.0
@@ -64,7 +64,7 @@ CREATE OR REPLACE FUNCTION pgplex._int(t text) RETURNS bigint
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE m text[]; v numeric;
 BEGIN
-  m := regexp_match(t, '^[ \t\n\v\f\r]*([+-]?)0*(\d*)');
+  m := regexp_match(t COLLATE "C", '^[ \t\n\v\f\r]*([+-]?)0*(\d*)');
   IF m[2] = '' THEN RETURN 0; END IF;
   IF length(m[2]) > 19 THEN
     RETURN CASE WHEN m[1] = '-' THEN -9223372036854775808 ELSE 9223372036854775807 END;
@@ -78,7 +78,7 @@ CREATE OR REPLACE FUNCTION pgplex._isint(t text) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE m text[]; d text;
 BEGIN
-  m := regexp_match(t, '^[ \t\n\v\f\r]*([+-]?)(\d*)(\.?)(\d*)([eE][+-]?\d)?');
+  m := regexp_match(t COLLATE "C", '^[ \t\n\v\f\r]*([+-]?)(\d*)(\.?)(\d*)([eE][+-]?\d)?');
   IF m[2] = '' AND m[4] = '' THEN RETURN true; END IF;
   IF m[3] = '.' OR m[5] IS NOT NULL THEN RETURN false; END IF;
   d := ltrim(m[2], '0');
@@ -275,12 +275,12 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT $1 $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_truthy(text) RETURNS boolean
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
 $$ SELECT CASE WHEN ascii($1) BETWEEN 49 AND 57 THEN true
-               ELSE $1 ~ '^[ \t\n\v\f\r]*[+-]?0*\.?0*[1-9]' END $$;
+               ELSE ($1 COLLATE "C") ~ '^[ \t\n\v\f\r]*[+-]?0*\.?0*[1-9]' END $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_truthy(bytea) RETURNS boolean
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pgplex.sqlite_truthy(encode($1, 'escape')) $$;
 
 CREATE OR REPLACE FUNCTION pgplex.sqlite_instr(text, text) RETURNS bigint
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT strpos($1, $2)::bigint $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT strpos($1 COLLATE "C", $2)::bigint $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_instr(bytea, bytea) RETURNS bigint
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT position($2 IN $1)::bigint $$;
 
@@ -439,11 +439,11 @@ DECLARE i int := 1; n int := length($1); c text; hex text := '';
 BEGIN
   WHILE i <= n LOOP
     c := substr($1, i, 1);
-    IF c ~ '^[0-9a-fA-F]$' THEN
-      IF substr($1, i + 1, 1) !~ '^[0-9a-fA-F]$' THEN RETURN NULL; END IF;
+    IF (c COLLATE "C") ~ '^[0-9a-fA-F]$' THEN
+      IF (substr($1, i + 1, 1) COLLATE "C") !~ '^[0-9a-fA-F]$' THEN RETURN NULL; END IF;
       hex := hex || c || substr($1, i + 1, 1);
       i := i + 2;
-    ELSIF strpos($2, c) > 0 THEN
+    ELSIF strpos($2 COLLATE "C", c) > 0 THEN
       i := i + 1;
     ELSE
       RETURN NULL;
@@ -453,7 +453,7 @@ BEGIN
 END $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_unhex(text) RETURNS bytea
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
-$$ SELECT CASE WHEN $1 ~ '^([0-9a-fA-F]{2})*$' THEN decode($1, 'hex') END $$;
+$$ SELECT CASE WHEN ($1 COLLATE "C") ~ '^([0-9a-fA-F]{2})*$' THEN decode($1, 'hex') END $$;
 
 -- shortcut: char(0) and surrogates cannot live in a PG text; they become U+FFFD / are dropped
 CREATE OR REPLACE FUNCTION pgplex.sqlite_char(VARIADIC bigint[]) RETURNS text
@@ -470,10 +470,20 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT CASE WHEN octet_length($1) > 0
 ------------------------------------------------------------------------------------------------
 -- printf / format. PostgreSQL cannot declare VARIADIC "any" outside C, so arguments are the
 -- SQLite text form of the values (the translator wraps each one in sqlite_text()).
--- shortcut: an infinite REAL argument arrives as 'Inf' and formats as 0 with %f/%e/%g
 ------------------------------------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION pgplex.sqlite_printf(fmt text, VARIADIC args text[]) RETURNS text
+-- A REAL argument arrives in sqlite_text() form; '1.0e+20' and 'Inf' must convert like the REAL.
+-- shortcut: TEXT arguments spelled exactly like that convert as REAL too.
+CREATE OR REPLACE FUNCTION pgplex._parg_real(a text) RETURNS double precision
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
+$$ SELECT CASE a WHEN 'Inf' THEN 'Infinity'::double precision WHEN '-Inf' THEN '-Infinity'::double precision
+                 ELSE pgplex._real(a) END $$;
+CREATE OR REPLACE FUNCTION pgplex._parg_int(a text) RETURNS bigint
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
+$$ SELECT CASE WHEN a IN ('Inf', '-Inf') OR (a COLLATE "C") ~ '^-?\d\.\d+e[+-]\d+$'
+               THEN pgplex.sqlite_cast_int(pgplex._parg_real(a)) ELSE pgplex._int(a) END $$;
+
+CREATE OR REPLACE FUNCTION pgplex._printf(fmt text, args text[]) RETURNS text
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 DECLARE
   o text := ''; L int; i int := 1; k int; c text; na int := coalesce(cardinality(args), 0); ai int := 1;
@@ -512,7 +522,7 @@ BEGIN
         END LOOP;
         IF c <> '.' AND c <> 'l' THEN done := true; ELSE i := i - 1; END IF;
       ELSIF c = '*' THEN
-        width := CASE WHEN ai <= na THEN coalesce(pgplex._int(args[ai]), 0) ELSE 0 END; ai := ai + 1;
+        width := CASE WHEN ai <= na THEN coalesce(pgplex._parg_int(args[ai]), 0) ELSE 0 END; ai := ai + 1;
         IF width < 0 THEN fl_left := true; width := -width; END IF;
         IF substr(fmt, i + 1, 1) <> '.' AND substr(fmt, i + 1, 1) <> 'l' THEN
           i := i + 1; c := substr(fmt, i, 1); done := true;
@@ -520,7 +530,7 @@ BEGIN
       ELSIF c = '.' THEN
         i := i + 1; c := substr(fmt, i, 1);
         IF c = '*' THEN
-          prec := CASE WHEN ai <= na THEN coalesce(pgplex._int(args[ai]), 0) ELSE 0 END; ai := ai + 1;
+          prec := CASE WHEN ai <= na THEN coalesce(pgplex._parg_int(args[ai]), 0) ELSE 0 END; ai := ai + 1;
           IF prec < 0 THEN prec := -prec; END IF;
           i := i + 1; c := substr(fmt, i, 1);
         ELSE
@@ -541,7 +551,7 @@ BEGIN
     i := i + 1;
     bylen := true;
     IF c IN ('d', 'i', 'r', 'u', 'x', 'X', 'o', 'p') THEN
-      iv := CASE WHEN ai <= na THEN coalesce(pgplex._int(args[ai]), 0) ELSE 0 END; ai := ai + 1;
+      iv := CASE WHEN ai <= na THEN coalesce(pgplex._parg_int(args[ai]), 0) ELSE 0 END; ai := ai + 1;
       IF c IN ('d', 'i', 'r') THEN
         neg := iv < 0; lv := abs(iv::numeric);
         q := CASE WHEN neg THEN '-' ELSE fl_prefix END;
@@ -574,7 +584,7 @@ BEGIN
         piece := CASE c WHEN 'x' THEN '0x' WHEN 'X' THEN '0X' WHEN 'o' THEN '0' WHEN 'p' THEN '0x' ELSE '' END || piece;
       END IF;
     ELSIF c IN ('f', 'e', 'E', 'g', 'G') THEN
-      piece := pgplex._fmt_float(CASE WHEN ai <= na THEN coalesce(pgplex._real(args[ai]), 0.0) ELSE 0.0 END,
+      piece := pgplex._fmt_float(CASE WHEN ai <= na THEN coalesce(pgplex._parg_real(args[ai]), 0.0) ELSE 0.0 END,
                                  c, prec, width, fl_left, fl_prefix, fl_alt, fl_alt2, fl_zero, fl_comma);
       ai := ai + 1;
     ELSIF c = '%' THEN
@@ -619,6 +629,9 @@ BEGIN
   END LOOP;
   RETURN o;
 END $$;
+-- binary comparisons inside, whatever the collation of the arguments
+CREATE OR REPLACE FUNCTION pgplex.sqlite_printf(fmt text, VARIADIC args text[]) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pgplex._printf($1 COLLATE "C", $2) $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_printf(text) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pgplex.sqlite_printf($1, VARIADIC '{}'::text[]) $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_format(text, VARIADIC text[]) RETURNS text
@@ -645,6 +658,12 @@ CREATE OR REPLACE FUNCTION pgplex.sqlite_min(VARIADIC text[]) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
 $$ SELECT CASE WHEN array_position($1, NULL) IS NULL THEN (SELECT min(x COLLATE "C") FROM unnest($1) x) END $$;
 
+-- group_concat(x): the builtin array_append grows its state in place (an expanded array in the
+-- aggregate context), so a group costs O(n); a text state is copied on every row (O(n^2)).
+CREATE OR REPLACE FUNCTION pgplex._gc_final(s anyarray) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
+$$ SELECT string_agg(pgplex.sqlite_text(x), ',' ORDER BY i) FROM unnest(s) WITH ORDINALITY u(x, i) $$;
+
 CREATE OR REPLACE FUNCTION pgplex._gc_join(s text, v text, sep text) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
 $$ SELECT CASE WHEN v IS NULL THEN s WHEN s IS NULL THEN v ELSE s || coalesce(sep, '') || v END $$;
@@ -664,12 +683,12 @@ DO $gen$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['text', 'bigint', 'integer', 'double precision', 'boolean', 'bytea'] LOOP
-    EXECUTE format($f$CREATE OR REPLACE FUNCTION pgplex._gc_step(text, %1$s) RETURNS text
-      LANGUAGE sql IMMUTABLE PARALLEL SAFE AS 'SELECT pgplex._gc_join($1, pgplex.sqlite_text($2), '','')'$f$, t);
+    EXECUTE format($f$CREATE OR REPLACE AGGREGATE pgplex.sqlite_group_concat(%1$s)
+      (sfunc = array_append, stype = %1$s[], finalfunc = pgplex._gc_final, parallel = safe)$f$, t);
+    -- shortcut: a 3-argument transition function cannot be a builtin, so this one is O(n^2) per
+    -- group; string_agg(sqlite_text(x), sep) has the same semantics if the translator needs speed
     EXECUTE format($f$CREATE OR REPLACE FUNCTION pgplex._gc_step(text, %1$s, text) RETURNS text
       LANGUAGE sql IMMUTABLE PARALLEL SAFE AS 'SELECT pgplex._gc_join($1, pgplex.sqlite_text($2), $3)'$f$, t);
-    EXECUTE format($f$CREATE OR REPLACE AGGREGATE pgplex.sqlite_group_concat(%1$s)
-      (sfunc = pgplex._gc_step, stype = text, parallel = safe)$f$, t);
     EXECUTE format($f$CREATE OR REPLACE AGGREGATE pgplex.sqlite_group_concat(%1$s, text)
       (sfunc = pgplex._gc_step, stype = text, parallel = safe)$f$, t);
   END LOOP;
@@ -838,15 +857,15 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION pgplex.sqlite_glob(pattern text, value text) RETURNS boolean
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT ($2 COLLATE "C") ~ pgplex._glob_re($1) $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT ($2 COLLATE "C") ~ pgplex._glob_re($1 COLLATE "C") $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_like(pattern text, value text) RETURNS boolean
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT ($2 COLLATE "C") ~ pgplex._like_re($1, '') $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT ($2 COLLATE "C") ~ pgplex._like_re($1 COLLATE "C", '') $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_like(pattern text, value text, escape text) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 BEGIN
   IF escape IS NULL THEN RETURN NULL; END IF;
   IF length(escape) <> 1 THEN RAISE EXCEPTION 'ESCAPE expression must be a single character'; END IF;
-  RETURN (value COLLATE "C") ~ pgplex._like_re(pattern, escape);
+  RETURN (value COLLATE "C") ~ pgplex._like_re(pattern COLLATE "C", escape);
 END $$;
 
 ------------------------------------------------------------------------------------------------
@@ -1210,6 +1229,12 @@ BEGIN
   RETURN ((p.ijd - j.ijd + 43200000) / 86400000)::int;
 END $$;
 
+-- C's "%0*d": lpad() would cut years like -4713 or -44
+CREATE OR REPLACE FUNCTION pgplex._pad0(v int, w int) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
+$$ SELECT CASE WHEN v < 0 THEN '-' || lpad((-v)::text, greatest(w - 1, length((-v)::text)), '0')
+               ELSE lpad(v::text, greatest(w, length(v::text)), '0') END $$;
+
 -- kind: date, time, datetime, julianday, unixepoch, or a strftime format
 CREATE OR REPLACE FUNCTION pgplex._dt_out(p pgplex._dtstate, kind text, fmt text) RETURNS text
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
@@ -1218,7 +1243,7 @@ BEGIN
   IF p IS NULL THEN RETURN NULL; END IF;
   p := pgplex._dt_hms(pgplex._dt_ymd(pgplex._dt_jd(p)));
   ys := CASE WHEN p.y < 0 THEN '-' ELSE '' END || lpad((abs(p.y) % 10000)::text, 4, '0');
-  y4 := CASE WHEN p.y < 0 THEN '-' || lpad((-p.y)::text, 3, '0') ELSE lpad(p.y::text, 4, '0') END;
+  y4 := pgplex._pad0(p.y, 4);
   sec := CASE WHEN p.subsec
               THEN lpad((trunc(1000.0 * p.s + 0.5)::int / 1000 % 100)::text, 2, '0') || '.'
                    || lpad((trunc(1000.0 * p.s + 0.5)::int % 1000)::text, 3, '0')
@@ -1245,8 +1270,8 @@ BEGIN
       WHEN 'e' THEN o := o || lpad(p.d::text, 2, ' ');
       WHEN 'f' THEN o := o || pgplex._fmt_float(least(p.s, 59.999), 'f', 3, 6, false, '', false, false, true, false);
       WHEN 'F' THEN o := o || y4 || '-' || lpad(p.mo::text, 2, '0') || '-' || lpad(p.d::text, 2, '0');
-      WHEN 'G' THEN o := o || lpad((pgplex._dt_thursday(p)).y::text, 4, '0');
-      WHEN 'g' THEN o := o || lpad(((pgplex._dt_thursday(p)).y % 100)::text, 2, '0');
+      WHEN 'G' THEN o := o || pgplex._pad0((pgplex._dt_thursday(p)).y, 4);
+      WHEN 'g' THEN o := o || pgplex._pad0((pgplex._dt_thursday(p)).y % 100, 2);
       WHEN 'H' THEN o := o || lpad(p.h::text, 2, '0');
       WHEN 'k' THEN o := o || lpad(p.h::text, 2, ' ');
       WHEN 'I', 'l' THEN
@@ -1289,10 +1314,10 @@ BEGIN
     conv := CASE k WHEN 'julianday' THEN '::double precision' WHEN 'unixepoch' THEN '::bigint' ELSE '' END;
     EXECUTE format($f$CREATE OR REPLACE FUNCTION pgplex.sqlite_%1$s(t text, VARIADIC mods text[] DEFAULT '{}')
       RETURNS %2$s LANGUAGE sql STABLE PARALLEL SAFE AS
-      $b$SELECT pgplex._dt_out(pgplex._dt_eval($1, NULL, 1 + cardinality($2), $2), %1$L, NULL)%3$s$b$$f$, k, rt, conv);
+      $b$SELECT pgplex._dt_out(pgplex._dt_eval($1 COLLATE "C", NULL, 1 + cardinality($2), $2 COLLATE "C"), %1$L, NULL)%3$s$b$$f$, k, rt, conv);
     EXECUTE format($f$CREATE OR REPLACE FUNCTION pgplex.sqlite_%1$s(t double precision, VARIADIC mods text[] DEFAULT '{}')
       RETURNS %2$s LANGUAGE sql STABLE PARALLEL SAFE AS
-      $b$SELECT CASE WHEN $1 IS NOT NULL THEN pgplex._dt_out(pgplex._dt_eval(NULL, $1, 1 + cardinality($2), $2), %1$L, NULL)%3$s END$b$$f$,
+      $b$SELECT CASE WHEN $1 IS NOT NULL THEN pgplex._dt_out(pgplex._dt_eval(NULL, $1, 1 + cardinality($2), $2 COLLATE "C"), %1$L, NULL)%3$s END$b$$f$,
       k, rt, conv);
     EXECUTE format($f$CREATE OR REPLACE FUNCTION pgplex.sqlite_%1$s() RETURNS %2$s LANGUAGE sql STABLE PARALLEL SAFE AS
       $b$SELECT pgplex._dt_out(pgplex._dt_eval(NULL, NULL, 0, NULL), %1$L, NULL)%3$s$b$$f$, k, rt, conv);
@@ -1300,12 +1325,12 @@ BEGIN
 END $gen$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_strftime(fmt text, t text, VARIADIC mods text[] DEFAULT '{}') RETURNS text
 LANGUAGE sql STABLE PARALLEL SAFE AS
-$$ SELECT pgplex._dt_out(pgplex._dt_eval($2, NULL, 1 + cardinality($3), $3), 'strftime', $1) $$;
+$$ SELECT pgplex._dt_out(pgplex._dt_eval($2 COLLATE "C", NULL, 1 + cardinality($3), $3 COLLATE "C"), 'strftime', $1 COLLATE "C") $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_strftime(fmt text, t double precision, VARIADIC mods text[] DEFAULT '{}') RETURNS text
 LANGUAGE sql STABLE PARALLEL SAFE AS
-$$ SELECT CASE WHEN $2 IS NOT NULL THEN pgplex._dt_out(pgplex._dt_eval(NULL, $2, 1 + cardinality($3), $3), 'strftime', $1) END $$;
+$$ SELECT CASE WHEN $2 IS NOT NULL THEN pgplex._dt_out(pgplex._dt_eval(NULL, $2, 1 + cardinality($3), $3 COLLATE "C"), 'strftime', $1 COLLATE "C") END $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_strftime(fmt text) RETURNS text
-LANGUAGE sql STABLE PARALLEL SAFE AS $$ SELECT pgplex._dt_out(pgplex._dt_eval(NULL, NULL, 0, NULL), 'strftime', $1) $$;
+LANGUAGE sql STABLE PARALLEL SAFE AS $$ SELECT pgplex._dt_out(pgplex._dt_eval(NULL, NULL, 0, NULL), 'strftime', $1 COLLATE "C") $$;
 
 ------------------------------------------------------------------------------------------------
 -- JSON
@@ -1325,7 +1350,7 @@ BEGIN
         IF k = 0 THEN RAISE EXCEPTION 'bad JSON path: ''%''', p; END IF;
         key := substr(p, i + 1, k - 1); i := i + k + 1;
       ELSE
-        key := substring(substr(p, i) FROM '^[^.\[]*');
+        key := substring(substr(p, i) COLLATE "C" FROM '^[^.\[]*');
         IF key = '' THEN RAISE EXCEPTION 'bad JSON path: ''%''', p; END IF;
         i := i + length(key);
       END IF;
@@ -1334,9 +1359,9 @@ BEGIN
       k := strpos(substr(p, i), ']');
       IF k = 0 THEN RAISE EXCEPTION 'bad JSON path: ''%''', p; END IF;
       inner_ := substr(p, i + 1, k - 2); i := i + k;
-      IF inner_ ~ '^\d+$' THEN res := res || ltrim(inner_, '0');
+      IF (inner_ COLLATE "C") ~ '^\d+$' THEN res := res || ltrim(inner_, '0');
         IF res[cardinality(res)] = '' THEN res[cardinality(res)] := '0'; END IF;
-      ELSIF inner_ ~ '^#-\d+$' THEN res := res || ('-' || substr(inner_, 3));
+      ELSIF (inner_ COLLATE "C") ~ '^#-\d+$' THEN res := res || ('-' || substr(inner_, 3));
       ELSIF inner_ = '#' THEN res := res || '2147483647'::text;
       ELSE RAISE EXCEPTION 'bad JSON path: ''%''', p;
       END IF;
@@ -1356,7 +1381,7 @@ $$ SELECT regexp_replace(t, '("(?:[^"\\]|\\.)*")|[ \t\n\r]+', '\1', 'g') $$;
 CREATE OR REPLACE FUNCTION pgplex._json_num(t text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
 $$ SELECT CASE WHEN t ~ '^-?\d+$' AND pgplex._isint(t) THEN t::bigint::text
-               ELSE pgplex.sqlite_text(t::double precision) END $$;
+               ELSE pgplex.sqlite_text(pgplex._real(t)) END $$;
 
 -- json value -> SQL value as text (strings unquoted, true/false 1/0, containers minified)
 CREATE OR REPLACE FUNCTION pgplex._json_sql(v json) RETURNS text
@@ -1369,8 +1394,8 @@ $$ SELECT CASE json_typeof(v) WHEN 'string' THEN v #>> '{}' WHEN 'number' THEN p
 CREATE OR REPLACE FUNCTION pgplex._json_abpath(p text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
 $$ SELECT CASE WHEN left(p, 1) = '$' THEN p
-               WHEN p ~ '^[A-Za-z0-9_]*$' THEN '$.' || p
-               WHEN p ~ '^\[.+\]$' THEN '$' || p
+               WHEN (p COLLATE "C") ~ '^[A-Za-z0-9_]*$' THEN '$.' || p
+               WHEN (p COLLATE "C") ~ '^\[.+\]$' THEN '$' || p
                ELSE '$."' || p || '"' END $$;
 
 CREATE OR REPLACE FUNCTION pgplex.sqlite_json_extract(j text, VARIADIC paths text[]) RETURNS text
@@ -1463,16 +1488,16 @@ BEGIN
   RETURN prev[lb + 1];
 END $$;
 CREATE OR REPLACE FUNCTION pgplex.sqlite_levenshtein(text, text) RETURNS bigint
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pgplex._editdist($1, $2, 1, 1, 1) $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pgplex._editdist($1 COLLATE "C", $2, 1, 1, 1) $$;
 -- spellfix1 editdist3 without a cost table: insert 100, delete 100, substitute 150
 CREATE OR REPLACE FUNCTION pgplex.sqlite_editdist3(text, text) RETURNS bigint
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pgplex._editdist($1, $2, 100, 100, 150) $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT pgplex._editdist($1 COLLATE "C", $2, 100, 100, 150) $$;
 
 -- FTS token stream: accents stripped (NFD minus combining marks), ICU lower case, runs of
 -- Unicode letters/digits
 CREATE OR REPLACE FUNCTION pgplex._fts_norm(t text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS
-$$ SELECT regexp_replace(lower(regexp_replace(normalize(t, NFD), '[\u0300-\u036f]', '', 'g') COLLATE pgplex.icu_root),
+$$ SELECT regexp_replace(lower(regexp_replace(normalize(t, NFD) COLLATE "C", '[\u0300-\u036f]', '', 'g') COLLATE pgplex.icu_root),
                          '[^[:alnum:]]+', ' ', 'g') $$;
 
 -- FTS4 query (enhanced syntax: AND, OR, NOT, parentheses, "phrase", prefix*) -> tsquery
@@ -1482,8 +1507,9 @@ DECLARE tok text; res text := ''; need_op boolean := false; pend text; depth int
         toks text[]; body text; pre boolean; term text;
 BEGIN
   FOR tok IN SELECT m[1] FROM regexp_matches(q, '("[^"]*"?|[()]|[^\s()"]+)', 'g') AS m LOOP
-    IF tok IN ('OR', 'AND', 'NOT') THEN
-      IF need_op THEN pend := CASE tok WHEN 'OR' THEN ' | ' WHEN 'AND' THEN ' & ' ELSE ' & !' END; END IF;
+    -- shortcut: NEAR and NEAR/n act as AND (ignore the distance); exact needs token positions
+    IF tok IN ('OR', 'AND', 'NOT') OR tok ~ '^NEAR(/\d+)?$' THEN
+      IF need_op THEN pend := CASE tok WHEN 'OR' THEN ' | ' WHEN 'NOT' THEN ' & !' ELSE ' & ' END; END IF;
       CONTINUE;
     END IF;
     IF tok = ')' THEN
@@ -1518,7 +1544,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION pgplex.sqlite_fts_match(doc text, query text) RETURNS boolean
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS
-$$ SELECT coalesce(to_tsvector('pg_catalog.simple'::regconfig, pgplex._fts_norm($1)) @@ pgplex._fts_query($2), false) $$;
+$$ SELECT coalesce(to_tsvector('pg_catalog.simple'::regconfig, pgplex._fts_norm($1)) @@ pgplex._fts_query($2 COLLATE "C"), false) $$;
 
 INSERT INTO pgplex.meta (key, value) VALUES ('runtime_version', '1')
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
