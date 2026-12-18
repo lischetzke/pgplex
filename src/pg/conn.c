@@ -272,33 +272,139 @@ static int install_runtime(pgx_conn *c)
     return rc;
 }
 
-/* Rows of the shadow's sqlite_master that describe PG-backed data */
-static int shadow_has_rows(pgx_conn *c, char **which_table)
+/* SQLite source of a PG-backed table's rows: FTS4 tables are read from %_content (no tokenizer
+ * needed), the rest directly. Yields the rowid first when the PG table keeps it apart. */
+static char *shadow_select(const pgx_table *t, int *with_rowid)
 {
-    int found = 0;
-    for (int i = 0; i < pgx_schema_ntables(c->schema_model) && !found; i++) {
-        const pgx_table *t = pgx_schema_table_at(c->schema_model, i);
-        if (t->kind == PGX_TABLE_LOCAL) continue;
-        char *q = sqlite3_mprintf("SELECT 1 FROM \"%w\" LIMIT 1", t->name);
-        sqlite3_stmt *st = NULL;
-        if (pgplex_real_sqlite3_prepare_v2(c->shadow, q, -1, &st, NULL) == SQLITE_OK &&
-            pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
-            found = 1;
-            *which_table = strdup(t->name);
-        }
-        pgplex_real_sqlite3_finalize(st);
+    int fts = t->kind == PGX_TABLE_FTS4, ric = 0;
+    for (int i = 0; i < t->ncols; i++) if (t->rowid_col && !strcasecmp(t->cols[i].name, t->rowid_col)) ric = 1;
+    *with_rowid = t->rowid_col && !ric;
+    jbuf b;
+    jb_init(&b);
+    jb_puts(&b, *with_rowid ? (fts ? "SELECT docid" : "SELECT rowid") : "SELECT NULL");
+    for (int i = 0; i < t->ncols; i++) {
+        char *q = fts ? sqlite3_mprintf(", \"c%d%w\"", i, t->cols[i].name) : sqlite3_mprintf(", \"%w\"", t->cols[i].name);
+        jb_puts(&b, q);
         sqlite3_free(q);
     }
-    return found;
+    char *q = sqlite3_mprintf(fts ? " FROM \"%w_content\"" : " FROM \"%w\"", t->name);
+    jb_puts(&b, q);
+    sqlite3_free(q);
+    return jb_take(&b);
 }
 
-/* Creates the PG objects for every object in the shadow (fresh schema, shadow without data). */
+static int64_t shadow_count(pgx_conn *c, const pgx_table *t)
+{
+    char *q = sqlite3_mprintf(t->kind == PGX_TABLE_FTS4 ? "SELECT count(*) FROM \"%w_content\"" : "SELECT count(*) FROM \"%w\"",
+                              t->name);
+    sqlite3_stmt *st = NULL;
+    int64_t n = 0;
+    if (pgplex_real_sqlite3_prepare_v2(c->shadow, q, -1, &st, NULL) == SQLITE_OK && pgplex_real_sqlite3_step(st) == SQLITE_ROW)
+        n = pgplex_real_sqlite3_column_int64(st, 0);
+    pgplex_real_sqlite3_finalize(st);
+    sqlite3_free(q);
+    return n;
+}
+
+/* Rows in the shadow's PG-backed tables; *big names a table when the total is past `limit` */
+static int64_t shadow_rows(pgx_conn *c, int64_t limit, const char **big)
+{
+    int64_t total = 0;
+    for (int i = 0; i < pgx_schema_ntables(c->schema_model); i++) {
+        const pgx_table *t = pgx_schema_table_at(c->schema_model, i);
+        if (t->kind == PGX_TABLE_LOCAL) continue;
+        int64_t n = shadow_count(c, t);
+        total += n;
+        if (n && total > limit && !*big) *big = t->name;
+    }
+    return total;
+}
+
+/* Copies the shadow's rows into the new PG tables (inside the bootstrap transaction). Used for the
+ * small database Plex copies from its template when it starts without one. */
+static int import_shadow_rows(pgx_conn *c)
+{
+    char *sid = PQescapeIdentifier(c->pg, c->schema, strlen(c->schema));
+    int rc = SQLITE_OK;
+    int64_t total = 0;
+    for (int i = 0; i < pgx_schema_ntables(c->schema_model) && rc == SQLITE_OK; i++) {
+        const pgx_table *t = pgx_schema_table_at(c->schema_model, i);
+        if (t->kind == PGX_TABLE_LOCAL || !shadow_count(c, t)) continue;
+        int with_rowid;
+        char *sel = shadow_select(t, &with_rowid);
+        sqlite3_stmt *st = NULL;
+        if (pgplex_real_sqlite3_prepare_v2(c->shadow, sel, -1, &st, NULL) != SQLITE_OK) {
+            pgx_set_error(c, SQLITE_CANTOPEN, "pgplex: cannot read %s from the database file: %s", t->name,
+                          pgplex_real_sqlite3_errmsg(c->shadow));
+            rc = SQLITE_CANTOPEN;
+            free(sel);
+            break;
+        }
+        free(sel);
+        char *tid = PQescapeIdentifier(c->pg, t->name, strlen(t->name));
+        jbuf q;
+        jb_init(&q);
+        jb_printf(&q, "INSERT INTO %s.%s (", sid, tid);
+        int np = 0;
+        if (with_rowid) {
+            char *id = PQescapeIdentifier(c->pg, t->rowid_col, strlen(t->rowid_col));
+            jb_puts(&q, id);
+            PQfreemem(id);
+            np++;
+        }
+        for (int k = 0; k < t->ncols; k++) {
+            char *id = PQescapeIdentifier(c->pg, t->cols[k].name, strlen(t->cols[k].name));
+            jb_printf(&q, "%s%s", np++ ? ", " : "", id);
+            PQfreemem(id);
+        }
+        jb_puts(&q, ") VALUES (");
+        for (int k = 1; k <= np; k++) jb_printf(&q, "%s$%d", k > 1 ? ", " : "", k);
+        jb_puts(&q, ")");
+        const char **vals = calloc((size_t)np, sizeof *vals);
+        int *lens = calloc((size_t)np, sizeof *lens), *fmts = calloc((size_t)np, sizeof *fmts);
+        while (rc == SQLITE_OK && vals && lens && fmts && pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
+            for (int k = 0; k < np; k++) {
+                int col = with_rowid ? k : k + 1, ci = with_rowid ? k - 1 : k;   /* ci < 0: the rowid */
+                int ty = pgplex_real_sqlite3_column_type(st, col);
+                int blob = ty == SQLITE_BLOB || (ty != SQLITE_NULL && ci >= 0 && !strcmp(t->cols[ci].pg_type, "bytea"));
+                vals[k] = ty == SQLITE_NULL ? NULL
+                        : blob ? pgplex_real_sqlite3_column_blob(st, col) : (const char *)pgplex_real_sqlite3_column_text(st, col);
+                lens[k] = pgplex_real_sqlite3_column_bytes(st, col);
+                fmts[k] = blob;
+                if (blob && !vals[k]) vals[k] = "";
+            }
+            PGresult *r = PQexecParams(c->pg, q.p, np, NULL, vals, lens, fmts, 0);
+            if (PQresultStatus(r) != PGRES_COMMAND_OK) rc = pgx_error_from_pg(c, r, "import template row");
+            PQclear(r);
+            total++;
+        }
+        if (!vals || !lens || !fmts) rc = SQLITE_NOMEM;
+        free(vals); free(lens); free(fmts);
+        pgplex_real_sqlite3_finalize(st);
+        if (rc == SQLITE_OK && t->rowid_col) {   /* identity sequences continue after the imported ids */
+            char *cid = PQescapeIdentifier(c->pg, t->rowid_col, strlen(t->rowid_col));
+            jb_reset(&q);
+            jb_printf(&q, "SELECT setval(pg_get_serial_sequence('%s.%s', '%s'), max(%s)) FROM %s.%s HAVING max(%s) IS NOT NULL",
+                      sid, tid, t->rowid_col, cid, sid, tid, cid);
+            PQfreemem(cid);
+            /* identifiers inside the string literal: names from Plex's schema never hold a quote */
+            if (!strchr(c->schema, '\'') && !strchr(t->name, '\'') && !strchr(t->rowid_col, '\''))
+                rc = pgx_exec_simple(c, q.p, "import sequence");
+        }
+        jb_free(&q);
+        PQfreemem(tid);
+    }
+    PQfreemem(sid);
+    if (rc == SQLITE_OK) PGLOG(PGL_INFO, "pg", "imported %lld rows of the new %s database into PostgreSQL", (long long)total, c->dbtag);
+    return rc;
+}
+
+/* Creates the PG objects for every object in the shadow; runs inside the bootstrap transaction. */
 static int create_pg_schema_from_shadow(pgx_conn *c)
 {
     static const char *order[] = {"table", "index", "view", "trigger"};
     jbuf all;
     jb_init(&all);
-    jb_puts(&all, "BEGIN;\n");
     int rc = SQLITE_OK;
     for (int o = 0; o < 4 && rc == SQLITE_OK; o++) {
         sqlite3_stmt *st = NULL;
@@ -324,48 +430,59 @@ static int create_pg_schema_from_shadow(pgx_conn *c)
         }
         pgplex_real_sqlite3_finalize(st);
     }
-    jb_puts(&all, "COMMIT;");
-    if (rc == SQLITE_OK) {
-        rc = pgx_exec_simple(c, all.p, "create schema from shadow");
-        if (rc) { pgx_exec_simple(c, "ROLLBACK", "rollback"); rc = SQLITE_CANTOPEN; }
-    }
+    if (rc == SQLITE_OK && all.len) rc = pgx_exec_simple(c, all.p, "create schema from shadow");
     jb_free(&all);
     return rc;
 }
 
+/* A file with more rows than this goes through pgplex-migrate (integrity checks, hashes, backup) */
+#define IMPORT_MAX_ROWS 10000
+
 static int bootstrap_schema(pgx_conn *c)
 {
-    const char *p[1] = {c->schema};
-    PGresult *r = PQexecParams(c->pg,
-        "SELECT count(*) FILTER (WHERE table_name = 'pgplex_schema_objects'), count(*) "
-        "FROM information_schema.tables WHERE table_schema = $1", 1, NULL, p, NULL, NULL, 0);
-    if (PQresultStatus(r) != PGRES_TUPLES_OK) {
-        int rc = pgx_error_from_pg(c, r, "inspect schema");
+    for (int locked = 0;; locked = 1) {
+        const char *p[1] = {c->schema};
+        PGresult *r = PQexecParams(c->pg,
+            "SELECT count(*) FILTER (WHERE table_name = 'pgplex_schema_objects'), count(*) "
+            "FROM information_schema.tables WHERE table_schema = $1", 1, NULL, p, NULL, NULL, 0);
+        if (PQresultStatus(r) != PGRES_TUPLES_OK) {
+            int rc = pgx_error_from_pg(c, r, "inspect schema");
+            PQclear(r);
+            if (locked) pgx_exec_simple(c, "ROLLBACK", "rollback");
+            return rc;
+        }
+        long marker = atol(PQgetvalue(r, 0, 0)), ntables = atol(PQgetvalue(r, 0, 1));
         PQclear(r);
-        return rc;
+        if (!marker && ntables) {
+            pgx_set_error(c, SQLITE_CANTOPEN,
+                          "pgplex: PostgreSQL schema \"%s\" holds %ld tables that pgplex did not create (plex-postgresql?). "
+                          "Migrate them with pgplex-migrate plexpg-to-pgplex or choose another PGPLEX_PG_%sSCHEMA",
+                          c->schema, ntables, c->which == PGX_DB_BLOBS ? "BLOBS_" : "");
+            PGLOG(PGL_ERROR, "pg", "%s", c->errmsg);
+            if (locked) pgx_exec_simple(c, "ROLLBACK", "rollback");
+            return SQLITE_CANTOPEN;
+        }
+        if (marker) return locked ? pgx_exec_simple(c, "COMMIT", "commit") : SQLITE_OK;
+        if (locked) break;
+        /* Plex Media Server and the scanner may both get here: one creates, the other waits and sees it */
+        char lk[96];
+        snprintf(lk, sizeof lk, "BEGIN; SELECT pg_advisory_xact_lock(%lld)", (long long)c->lock_key);
+        int rc = pgx_exec_simple(c, lk, "bootstrap lock");
+        if (rc) return rc;
     }
-    long marker = atol(PQgetvalue(r, 0, 0)), ntables = atol(PQgetvalue(r, 0, 1));
-    PQclear(r);
-    if (!marker && ntables) {
-        pgx_set_error(c, SQLITE_CANTOPEN,
-                      "pgplex: PostgreSQL schema \"%s\" holds %ld tables that pgplex did not create (plex-postgresql?). "
-                      "Migrate them with pgplex-migrate plexpg-to-pgplex or choose another PGPLEX_PG_%sSCHEMA",
-                      c->schema, ntables, c->which == PGX_DB_BLOBS ? "BLOBS_" : "");
-        PGLOG(PGL_ERROR, "pg", "%s", c->errmsg);
-        return SQLITE_CANTOPEN;
-    }
-    if (marker) return SQLITE_OK;
 
-    /* Fresh PG schema. The shadow may be new (Plex creates everything through us) or hold a
-     * schema without data; a shadow with data must be migrated, never silently shadowed. */
-    char *t = NULL;
-    if (shadow_has_rows(c, &t)) {
+    /* Fresh PG schema. The shadow may be new (Plex creates everything through us) or a copy of
+     * Plex's small template (Plex copies one when it starts without a database): those rows are
+     * imported. A real library goes through pgplex-migrate, never silently shadowed. */
+    const char *big = NULL;
+    int64_t rows = shadow_rows(c, IMPORT_MAX_ROWS, &big);
+    if (big) {
         pgx_set_error(c, SQLITE_CANTOPEN,
-                      "pgplex: %s contains data (table %s) but PostgreSQL schema \"%s\" is empty. "
+                      "pgplex: %s contains data (%lld rows, table %s) but PostgreSQL schema \"%s\" is empty. "
                       "Run pgplex-migrate sqlite-to-pgplex first.", c->which == PGX_DB_BLOBS ? BLOBS_FILE : LIB_FILE,
-                      t, c->schema);
+                      (long long)rows, big, c->schema);
         PGLOG(PGL_ERROR, "pg", "%s", c->errmsg);
-        free(t);
+        pgx_exec_simple(c, "ROLLBACK", "rollback");
         return SQLITE_CANTOPEN;
     }
     jbuf b;
@@ -376,10 +493,15 @@ static int bootstrap_schema(pgx_conn *c)
     PQfreemem(ident);
     int rc = pgx_exec_simple(c, b.p, "create schema");
     jb_free(&b);
-    if (rc) return rc;
+    if (!rc && pgx_schema_ntables(c->schema_model) > 0) rc = create_pg_schema_from_shadow(c);
+    if (!rc && rows) rc = import_shadow_rows(c);
+    if (!rc) rc = pgx_exec_simple(c, "COMMIT", "commit");
+    if (rc) {
+        pgx_exec_simple(c, "ROLLBACK", "rollback");
+        return rc == SQLITE_NOMEM ? rc : SQLITE_CANTOPEN;
+    }
     PGLOG(PGL_INFO, "pg", "created PostgreSQL schema %s for %s", c->schema, c->dbtag);
-    if (pgx_schema_ntables(c->schema_model) > 0) rc = create_pg_schema_from_shadow(c);
-    return rc;
+    return SQLITE_OK;
 }
 
 /* ---- schema model ---- */

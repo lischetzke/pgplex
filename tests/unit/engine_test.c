@@ -151,10 +151,27 @@ static void test_errors(sqlite3 *db)
     CHECK(exec(db, "SELECT 1") == SQLITE_OK);   /* the handle recovers */
 }
 
+/* Plex copies a small template database when it starts without one: its rows are imported */
+static void make_template(const char *path)
+{
+    sqlite3 *t = NULL;
+    char tmp[200];
+    snprintf(tmp, sizeof tmp, "%s/template.db", dir);
+    CHECK(sqlite3_open(tmp, &t) == SQLITE_OK);
+    CHECK(exec(t, "CREATE TABLE \"blobs\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"blob_type\" integer, "
+                  "\"linked_id\" integer, \"blob\" blob);"
+                  "CREATE TABLE \"schema_migrations\" (\"version\" varchar(255) NOT NULL);"
+                  "INSERT INTO schema_migrations VALUES ('20240101'), ('20240102');"
+                  "INSERT INTO blobs (id, blob_type, blob) VALUES (7, 3, x'00ff10')") == SQLITE_OK);
+    sqlite3_close(t);
+    CHECK(rename(tmp, path) == 0);
+}
+
 static void test_blobs(sqlite3 *db)
 {
-    CHECK(exec(db, "CREATE TABLE \"blobs\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"blob_type\" integer, "
-                   "\"linked_id\" integer, \"blob\" blob)") == SQLITE_OK);
+    CHECK(one_int(db, "SELECT count(*) FROM schema_migrations") == 2);
+    CHECK(one_int(db, "SELECT length(blob) FROM blobs WHERE id = 7") == 3);
+    CHECK(exec(db, "DELETE FROM blobs") == SQLITE_OK);
     unsigned char data[3000];
     for (size_t i = 0; i < sizeof data; i++) data[i] = (unsigned char)(i * 7);   /* contains NUL bytes */
     sqlite3_stmt *st = NULL;
@@ -162,7 +179,8 @@ static void test_blobs(sqlite3 *db)
     sqlite3_bind_blob(st, 1, data, sizeof data, SQLITE_STATIC);
     CHECK(sqlite3_step(st) == SQLITE_DONE);
     sqlite3_finalize(st);
-    CHECK(sqlite3_prepare_v2(db, "SELECT blob, length(blob) FROM blobs WHERE id = 1", -1, &st, NULL) == SQLITE_OK);
+    CHECK(sqlite3_last_insert_rowid(db) == 8);   /* the identity continues after the imported id */
+    CHECK(sqlite3_prepare_v2(db, "SELECT blob, length(blob) FROM blobs WHERE id = 8", -1, &st, NULL) == SQLITE_OK);
     CHECK(sqlite3_step(st) == SQLITE_ROW);
     CHECK(sqlite3_column_type(st, 0) == SQLITE_BLOB);
     CHECK(sqlite3_column_bytes(st, 0) == (int)sizeof data);
@@ -256,6 +274,7 @@ int main(void)
     CHECK(one_int(db, "SELECT count(*) FROM metadata_items") == 0);
     sqlite3_close(db);
 
+    make_template(blobs);
     CHECK(sqlite3_open_v2(blobs, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK);
     test_blobs(db);
     sqlite3_close(db);
