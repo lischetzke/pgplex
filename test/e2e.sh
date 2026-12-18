@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# End-to-end tests: real Plex (stock linuxserver image) on pgplex + PostgreSQL.
+#   test/e2e.sh fresh     Plex creates its databases from scratch on PostgreSQL
+#   test/e2e.sh migrate   seed SQLite -> pgplex -> Plex runs on it -> back to SQLite -> stock Plex
+#   test/e2e.sh all
+# Needs: ./build.sh output in dist/, the seed config from test/compose.seed.yml in
+# test/data/seed/config (claimed server), media in MEDIA_DIR (default D:/media).
+# The Plex token is read from the seed's Preferences.xml and never printed.
+# SPDX-License-Identifier: LGPL-3.0-only
+set -euo pipefail
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+cd "$(dirname "$0")"
+ROOT=$(cd .. && pwd)
+SEED=data/seed/config
+CFG=data/e2e/config
+DBDIR="Library/Application Support/Plex Media Server/Plug-in Support/Databases"
+PLEX_SQLITE="/usr/lib/plexmediaserver/Plex SQLite"
+URL=http://localhost:32411
+DC=(docker compose -f compose.pg.yml)
+EXPECT_EPISODES=${EXPECT_EPISODES:-4}
+fails=0
+
+log() { printf '\n=== %s\n' "$*"; }
+ok() { printf '  ok   %s\n' "$*"; }
+bad() { printf '  FAIL %s\n' "$*"; fails=$((fails + 1)); }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+
+token() { sed -n 's/.*PlexOnlineToken="\([^"]*\)".*/\1/p' "$CFG/Library/Application Support/Plex Media Server/Preferences.xml"; }
+api() { curl -fsS -H "X-Plex-Token: $TOKEN" -H 'Accept: application/json' "$@"; }
+jq_() { python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+
+wait_up() {
+    for _ in $(seq 1 120); do
+        if curl -fsS -o /dev/null "$URL/identity" 2>/dev/null; then return 0; fi
+        sleep 2
+    done
+    echo "Plex did not come up" >&2
+    return 1
+}
+
+reset() {
+    "${DC[@]}" --profile stock down -v --remove-orphans >/dev/null 2>&1 || true
+    rm -rf data/e2e
+    mkdir -p data/e2e data/logs
+    : > data/logs/pgplex.log
+}
+
+copy_seed() {
+    cp -r "$SEED" "$CFG"
+    # cached metadata and logs are not part of the test
+    rm -rf "$CFG/Library/Application Support/Plex Media Server/Logs"
+}
+
+episodes() { api "$URL/library/sections/1/all?type=4" | jq_ "len(d['MediaContainer'].get('Metadata', []))"; }
+first_episode() { api "$URL/library/sections/1/all?type=4&sort=index" | jq_ "d['MediaContainer']['Metadata'][0]['ratingKey']"; }
+view_count() { api "$URL/library/metadata/$1" | jq_ "d['MediaContainer']['Metadata'][0].get('viewCount', 0)"; }
+search_hits() { api "$URL/hubs/search?query=assassin&limit=10" | jq_ "sum(h.get('size', 0) for h in d['MediaContainer'].get('Hub', []))"; }
+
+wait_episodes() {
+    for _ in $(seq 1 90); do
+        [ "$(episodes 2>/dev/null || echo 0)" -ge "$EXPECT_EPISODES" ] && return 0
+        sleep 2
+    done
+    return 1
+}
+
+plex_sqlite() { # db-file sql  (inside the running container, through whatever libsqlite3.so it has)
+    "${DC[@]}" exec -T "$SVC" "$PLEX_SQLITE" "/config/$DBDIR/$1" "$2"
+}
+
+integrity() {
+    check "library integrity_check" test "$(plex_sqlite com.plexapp.plugins.library.db 'PRAGMA integrity_check' | tr -d '\r')" = ok
+    check "blobs integrity_check" test "$(plex_sqlite com.plexapp.plugins.library.blobs.db 'PRAGMA integrity_check' | tr -d '\r')" = ok
+}
+
+log_errors() {
+    local n
+    n=$(grep -c '"level":"error"' data/logs/pgplex.log || true)
+    if [ "$n" = 0 ]; then ok "no errors in pgplex.log"; else
+        bad "$n errors in pgplex.log"
+        grep '"level":"error"' data/logs/pgplex.log | cut -c1-400 | sort | uniq -c | sort -rn | head -15
+    fi
+    local pms="$CFG/Library/Application Support/Plex Media Server/Logs/Plex Media Server.log"
+    if [ -f "$pms" ]; then
+        n=$(grep -c ' ERROR - ' "$pms" || true)
+        printf '  info %s ERROR lines in Plex Media Server.log\n' "$n"
+        grep ' ERROR - ' "$pms" | sed 's/X-Plex-Token=[^& ]*/X-Plex-Token=***/g' | cut -c1-300 | head -10 || true
+    fi
+}
+
+exercise() { # scan state, watched state, search, restart persistence
+    check "library has $EXPECT_EPISODES episodes" wait_episodes
+    local key
+    key=$(first_episode)
+    check "search finds the show" test "$(search_hits)" -ge 1
+    api -o /dev/null "$URL/:/scrobble?key=$key&identifier=com.plexapp.plugins.library"
+    check "episode $key marked watched" test "$(view_count "$key")" -ge 1
+    "${DC[@]}" restart "$SVC" >/dev/null
+    wait_up
+    check "watched state survives a restart" test "$(view_count "$key")" -ge 1
+    check "still $EXPECT_EPISODES episodes after restart" test "$(episodes)" -eq "$EXPECT_EPISODES"
+}
+
+psql_() { "${DC[@]}" exec -T postgres psql -U plex -d plex -tAc "$1" | tr -d '\r'; }
+
+# ---------------------------------------------------------------------------------------------
+
+test_fresh() {
+    log "fresh install on PostgreSQL"
+    reset
+    copy_seed
+    rm -f "$CFG/$DBDIR"/com.plexapp.plugins.library*.db*
+    SVC=plex
+    "${DC[@]}" up -d plex
+    wait_up
+    TOKEN=$(token)
+    check "schemas created" test "$(psql_ "select count(*) from information_schema.tables where table_schema in ('plex','plex_blobs')")" -gt 100
+    api -X POST -o /dev/null "$URL/library/sections?name=TV&type=show&agent=tv.plex.agents.series&scanner=Plex%20TV%20Series&language=en-US&location=%2Fdata%2Ftv"
+    exercise
+    check "episodes are in PostgreSQL" test "$(psql_ "select count(*) from plex.metadata_items where metadata_type = 4")" -eq "$EXPECT_EPISODES"
+    integrity
+    log_errors
+    "${DC[@]}" stop plex >/dev/null
+}
+
+test_migrate() {
+    log "seed SQLite -> pgplex -> SQLite"
+    reset
+    copy_seed
+    SVC=plex
+    "${DC[@]}" up -d postgres
+    "${DC[@]}" up --wait postgres >/dev/null
+    local net=pgplex-e2e_default
+    PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-sqlite-to-pgplex.sh" --config "$PWD/$CFG" --network $net
+    check "originals kept" ls "$CFG/$DBDIR"/com.plexapp.plugins.library.db.pre-pgplex-* >/dev/null
+    "${DC[@]}" up -d plex
+    wait_up
+    TOKEN=$(token)
+    exercise
+    integrity
+    log_errors
+    "${DC[@]}" stop plex >/dev/null
+
+    log "pgplex -> SQLite, then stock Plex"
+    PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-sqlite.sh" --config "$PWD/$CFG" --network $net
+    SVC=plex-stock
+    "${DC[@]}" --profile stock up -d plex-stock
+    wait_up
+    local key
+    key=$(first_episode)
+    check "stock Plex sees $EXPECT_EPISODES episodes" test "$(episodes)" -eq "$EXPECT_EPISODES"
+    check "watched state came back" test "$(view_count "$key")" -ge 1
+    check "search works on SQLite" test "$(search_hits)" -ge 1
+    integrity
+    "${DC[@]}" --profile stock stop plex-stock >/dev/null
+}
+
+case ${1:-all} in
+fresh) test_fresh ;;
+migrate) test_migrate ;;
+all) test_fresh; test_migrate ;;
+*) echo "usage: $0 fresh|migrate|all" >&2; exit 2 ;;
+esac
+log "$fails failure(s)"
+[ "$fails" = 0 ]

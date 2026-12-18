@@ -195,30 +195,51 @@ static void put_copy(jbuf *b, const cval *v)
 
 /* ---- column lists ---- */
 
+static int has_column(sqlite3 *db, const char *table, const char *col)
+{
+    return sqlite3_table_column_metadata(db, "main", table, col, NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+}
+
 /* SQLite SELECT that yields the rowid first, then the PG columns in order. FTS4 tables are read
- * from their %_content table, which needs no tokenizer. */
-static char *sqlite_select(const pgx_table *t)
+ * from their %_content table, which needs no tokenizer. A column the file lacks reads as NULL. */
+static char *sqlite_select(sqlite3 *db, const pgx_table *t)
 {
     jbuf b;
     jb_init(&b);
-    if (t->kind == PGX_TABLE_FTS4) {
-        jb_puts(&b, "SELECT docid");
-        for (int i = 0; i < t->ncols; i++) jb_printf(&b, ", \"c%d%s\"", i, t->cols[i].name);
-        char *q = sqlite3_mprintf(" FROM \"%w_content\" ORDER BY docid", t->name);
+    int fts = t->kind == PGX_TABLE_FTS4;
+    char *src = fts ? sqlite3_mprintf("%s_content", t->name) : sqlite3_mprintf("%s", t->name);
+    jb_puts(&b, fts ? "SELECT docid" : "SELECT rowid");
+    for (int i = 0; i < t->ncols; i++) {
+        char *col = fts ? sqlite3_mprintf("c%d%s", i, t->cols[i].name) : sqlite3_mprintf("%s", t->cols[i].name);
+        char *q = has_column(db, src, col) ? sqlite3_mprintf(", \"%w\"", col) : sqlite3_mprintf(", NULL");
         jb_puts(&b, q);
         sqlite3_free(q);
-    } else {
-        jb_puts(&b, "SELECT rowid");
-        for (int i = 0; i < t->ncols; i++) {
-            char *q = sqlite3_mprintf(", \"%w\"", t->cols[i].name);
-            jb_puts(&b, q);
-            sqlite3_free(q);
-        }
-        char *q = sqlite3_mprintf(" FROM \"%w\" ORDER BY rowid", t->name);
-        jb_puts(&b, q);
-        sqlite3_free(q);
+        sqlite3_free(col);
     }
+    char *q = sqlite3_mprintf(" FROM \"%w\" ORDER BY 1", src);
+    jb_puts(&b, q);
+    sqlite3_free(q);
+    sqlite3_free(src);
     return jb_take(&b);
+}
+
+void mig_check_source_columns(sqlite3 *db, const pgx_table *t)
+{
+    if (t->kind == PGX_TABLE_FTS4) return;
+    char *q = sqlite3_mprintf("SELECT name FROM pragma_table_info(%Q)", t->name);
+    sqlite3_stmt *st = NULL;
+    if (pgplex_real_sqlite3_prepare_v2(db, q, -1, &st, NULL)) mig_die("%s: %s", q, pgplex_real_sqlite3_errmsg(db));
+    sqlite3_free(q);
+    while (pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
+        const char *c = (const char *)pgplex_real_sqlite3_column_text(st, 0);
+        int known = 0;
+        for (int i = 0; i < t->ncols && !known; i++) known = !strcasecmp(c, t->cols[i].name);
+        if (!known && !g_opt.force) mig_die("column %s.%s is not in this Plex version's schema; --force drops it", t->name, c);
+        if (!known) mig_log("  dropping column %s.%s (--force)", t->name, c);
+    }
+    pgplex_real_sqlite3_finalize(st);
+    for (int i = 0; i < t->ncols; i++)
+        if (!has_column(db, t->name, t->cols[i].name)) mig_log("  %s.%s is missing in the source: NULL", t->name, t->cols[i].name);
 }
 
 /* PG column list matching sqlite_select(): the rowid column only when it is not one of cols */
@@ -274,7 +295,7 @@ int64_t mig_copy_sqlite_to_pg(sqlite3 *src, PGconn *pg, const char *schema, cons
     if (PQresultStatus(r) != PGRES_COPY_IN) mig_die("%s: %s", b.p, PQresultErrorMessage(r));
     PQclear(r);
 
-    char *q = sqlite_select(t);
+    char *q = sqlite_select(src, t);
     sqlite3_stmt *st = NULL;
     if (pgplex_real_sqlite3_prepare_v2(src, q, -1, &st, NULL)) mig_die("%s: %s", q, pgplex_real_sqlite3_errmsg(src));
     free(q);
@@ -460,7 +481,7 @@ int64_t mig_copy_pg_to_pg(PGconn *src, const char *src_schema, PGconn *dst, cons
 
 uint64_t mig_hash_sqlite(sqlite3 *db, const pgx_table *t, int64_t *rows)
 {
-    char *q = sqlite_select(t);
+    char *q = sqlite_select(db, t);
     sqlite3_stmt *st = NULL;
     if (pgplex_real_sqlite3_prepare_v2(db, q, -1, &st, NULL)) mig_die("%s: %s", q, pgplex_real_sqlite3_errmsg(db));
     free(q);

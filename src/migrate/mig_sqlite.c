@@ -11,6 +11,11 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -234,4 +239,73 @@ void mig_plex_sqlite(const char *dbpath, const char *sql)
     waitpid(pid, &status, 0);
     unlink(tmpl);
     if (!WIFEXITED(status) || WEXITSTATUS(status)) mig_die("Plex SQLite failed on %s (status %d)", dbpath, status);
+}
+
+/* Starts the Plex Media Server of this image on an empty data directory until it has created its
+ * databases, then stops it: a schema exactly as this Plex version makes it, without user data. */
+const char *mig_plex_template(void)
+{
+    static char dir[] = "/tmp/pgplex-template-XXXXXX";
+    static char lib[256];
+    if (lib[0]) return lib;
+    if (!mkdtemp(dir)) mig_die("mkdtemp: %s", strerror(errno));
+    const char *home = "/usr/lib/plexmediaserver";
+    char bin[300], env_dir[300], env_tmp[300], tmpd[300];
+    snprintf(bin, sizeof bin, "%s/Plex Media Server", home);
+    snprintf(tmpd, sizeof tmpd, "%s/tmp", dir);
+    mkdir(tmpd, 0700);
+    snprintf(env_dir, sizeof env_dir, "PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=%s", dir);
+    snprintf(env_tmp, sizeof env_tmp, "TMPDIR=%s", tmpd);
+    /* PMS insists on this path as its temp dir */
+    mkdir("/run/plex-temp", 01777);
+    char *env[] = {env_dir, env_tmp, "PLEX_MEDIA_SERVER_HOME=/usr/lib/plexmediaserver", "HOME=/tmp", NULL};
+    char *argv[] = {bin, NULL};
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    pid_t pid;
+    int rc = posix_spawn(&pid, bin, &fa, &at, argv, env);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
+    if (rc) mig_die("cannot start %s: %s (run pgplex-migrate inside the Plex image)", bin, strerror(rc));
+    mig_log("creating a schema template with this image's Plex Media Server");
+    snprintf(lib, sizeof lib, "%s/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db", dir);
+    char blobs[300];
+    snprintf(blobs, sizeof blobs, "%s/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.blobs.db", dir);
+    int ready = 0;
+    for (int i = 0; i < 240 && !ready; i++) {
+        usleep(500000);
+        if (access(lib, R_OK) || access(blobs, R_OK)) continue;
+        /* the HTTP port opens after the database migrations are done */
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(32400), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        ready = fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a) == 0;
+        if (fd >= 0) close(fd);
+    }
+    kill(-pid, SIGTERM);
+    for (int i = 0; i < 100 && waitpid(pid, NULL, WNOHANG) == 0; i++) usleep(100000);
+    kill(-pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    if (!ready) mig_die("Plex Media Server did not create its databases within 2 minutes");
+    return lib;
+}
+
+char *mig_sqlite_migrations(sqlite3 *db)
+{
+    sqlite3_stmt *st = NULL;
+    if (pgplex_real_sqlite3_prepare_v2(db, "SELECT version FROM schema_migrations ORDER BY version", -1, &st, NULL))
+        mig_die("schema_migrations: %s", pgplex_real_sqlite3_errmsg(db));
+    jbuf b;
+    jb_init(&b);
+    while (pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
+        jb_puts(&b, (const char *)pgplex_real_sqlite3_column_text(st, 0));
+        jb_putc(&b, '\n');
+    }
+    pgplex_real_sqlite3_finalize(st);
+    return jb_take(&b);
 }

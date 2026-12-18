@@ -34,6 +34,12 @@ int64_t mig_sqlite_count(sqlite3 *db, const char *table);
 /* Runs SQL through Plex's own SQLite binary (it has Plex's FTS tokenizer and collations). */
 void mig_plex_sqlite(const char *dbpath, const char *sql);
 
+/* Fresh library.db made by this image's Plex Media Server (blobs.db next to it, same schema).
+ * Only inside the Plex image. */
+const char *mig_plex_template(void);
+/* Set of schema_migrations versions, sorted, newline-joined (malloc'd). */
+char *mig_sqlite_migrations(sqlite3 *db);
+
 /* ---- PostgreSQL side (mig_pg.c) ---- */
 PGconn *mig_pg_connect(const char *dsn);   /* dsn NULL: PGPLEX_PG_* / PLEX_PG_* environment */
 void mig_pg_exec(PGconn *pg, const char *sql);
@@ -59,5 +65,8 @@ uint64_t mig_hash_pg(PGconn *pg, const char *schema, const pgx_table *t, int64_t
 
 /* tables whose rows pgplex keeps in PostgreSQL (ordinary, FTS4 content, rtree) */
 int mig_table_copied(const pgx_schema *s, const pgx_table *t);
+/* Source column checks when the data file is not the schema file: missing columns read as NULL,
+ * extra columns are refused unless --force. Call before copying from db. */
+void mig_check_source_columns(sqlite3 *db, const pgx_table *t);
 
 #endif

@@ -1,0 +1,60 @@
+# End-to-end: stock linuxserver Plex with pgplex on PostgreSQL. Driven by test/e2e.sh.
+name: pgplex-e2e
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      - POSTGRES_USER=plex
+      - POSTGRES_PASSWORD=plex-test
+      - POSTGRES_DB=plex
+    ports:
+      - "127.0.0.1:55433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "plex"]
+      interval: 2s
+      retries: 30
+  plex:
+    image: ${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Berlin
+      - VERSION=docker
+      - PLEX_PG_HOST=postgres
+      - PLEX_PG_PASSWORD=plex-test
+      - PGPLEX_LOG_LEVEL=trace
+      - PGPLEX_LOG_BINDS=1
+      - PGPLEX_LOG_FILE=/logs/pgplex.log
+      - PGPLEX_LOG_MAX_MB=500
+      - PGPLEX_INFLUX_URL=${PGPLEX_INFLUX_URL:-}
+      - PGPLEX_INFLUX_ORG=${PGPLEX_INFLUX_ORG:-}
+      - PGPLEX_INFLUX_BUCKET=${PGPLEX_INFLUX_BUCKET:-}
+      - PGPLEX_INFLUX_TOKEN=${PGPLEX_INFLUX_TOKEN:-}
+    ports:
+      - "32411:32400"
+    volumes:
+      - ${PGPLEX_LIB:-../dist/libsqlite3.so}:/usr/lib/plexmediaserver/lib/libsqlite3.so:ro
+      - ./data/e2e/config:/config
+      - ./data/logs:/logs
+      - ${MEDIA_DIR:-D:/media}:/data/tv/My Status as an Assassin Obviously Exceeds the Hero's:ro
+  # the same config on Plex's own SQLite, after migrating back
+  plex-stock:
+    profiles: [stock]
+    image: ${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Berlin
+      - VERSION=docker
+    ports:
+      - "32411:32400"
+    volumes:
+      - ./data/e2e/config:/config
+      - ${MEDIA_DIR:-D:/media}:/data/tv/My Status as an Assassin Obviously Exceeds the Hero's:ro
+volumes:
+  pgdata:
