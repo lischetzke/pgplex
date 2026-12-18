@@ -393,9 +393,17 @@ static void res_window(tctx *c, window *w, scope *sc)
     if (w->f_end) res_expr(c, w->f_end, sc);
 }
 
+static void res_expr1(tctx *c, expr *e, scope *sc);
 void res_expr(tctx *c, expr *e, scope *sc)
 {
     if (!e || e->resolved) return;
+    if (++c->depth > TR_MAX_DEPTH) terr(c, "Expression tree is too large (maximum depth %d)", TR_MAX_DEPTH);
+    res_expr1(c, e, sc);
+    c->depth--;
+}
+
+static void res_expr1(tctx *c, expr *e, scope *sc)
+{
     e->resolved = 1;
     switch (e->kind) {
     case E_INT: e->ty = T_INT; {
@@ -745,7 +753,8 @@ static void res_core(tctx *c, core *co, select *s, scope *up, int single)
         res_expr(c, g, sc);
         co->gexpr[i] = g;
         if (g->kind == E_INT) {
-            long k = strtol(g->z, NULL, 10);
+            long k = 0;   /* bounded: the token is not NUL-terminated */
+            for (int j = 0; j < g->n && k <= co->nx && g->z[j] >= '0' && g->z[j] <= '9'; j++) k = k * 10 + (g->z[j] - '0');
             if (k >= 1 && k <= co->nx && co->xcols[k - 1].e) co->gexpr[i] = co->xcols[k - 1].e;
         }
     }
@@ -808,7 +817,15 @@ scope *res_with(tctx *c, with *w, scope *up)
     return ws;
 }
 
+static void res_select1(tctx *c, select *s, scope *up, cte *self);
 void res_select(tctx *c, select *s, scope *up, cte *self)
+{
+    if (++c->depth > TR_MAX_DEPTH) terr(c, "Expression tree is too large (maximum depth %d)", TR_MAX_DEPTH);
+    res_select1(c, s, up, self);
+    c->depth--;
+}
+
+static void res_select1(tctx *c, select *s, scope *up, cte *self)
 {
     scope *ws = s->with ? res_with(c, s->with, up) : up;
     for (int k = 0; k < s->ncores; k++) {

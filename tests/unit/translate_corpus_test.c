@@ -207,6 +207,21 @@ static void prepare_ddl_state(const char *sql, const pgx_translation *t)
     }
 }
 
+/* runs a sequence of SQLite statements on PG for real (not rolled back one by one): DDL that only
+ * works after earlier DDL, and values PG would reject at execution time; 1 when all succeed */
+static int run_seq(const pgx_schema *sc, const char *const *seq, int n)
+{
+    int ok = 1;
+    for (int i = 0; i < n; i++) {
+        pgx_translation t;
+        char *err = NULL, *e = NULL;
+        if (pgx_translate(sc, seq[i], -1, &opts, &t, NULL, &err)) { fprintf(stderr, "SEQ translate: %s\n  %s\n", err, seq[i]); free(err); ok = 0; continue; }
+        if (t.pg_sql && !exec_ok(t.pg_sql, &e)) { fprintf(stderr, "SEQ exec: %s  %s\n  -> %s\n", e, seq[i], t.pg_sql); free(e); ok = 0; }
+        pgx_translation_free(&t);
+    }
+    return ok;
+}
+
 static const char *route_name[] = { "PG", "LOCAL", "BOTH", "MIXED" };
 static const char *kind_name[] = { "SELECT", "INSERT", "UPDATE", "DELETE", "DDL", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT",
                                    "RELEASE", "ROLLBACK_TO", "PRAGMA", "VACUUM", "ANALYZE", "REINDEX", "ATTACH", "DETACH",
@@ -340,6 +355,37 @@ int main(void)
     if (n_excl_ok) fprintf(stderr, "note: %d excluded statements work now\n", n_excl_ok);
     CHECK(n_tr == nstmts - n_excl);
     CHECK(n_prep == n_need);
+
+    /* sequences: a trigger re-created after its table was dropped, DROP in another letter case */
+    {
+        pgx_schema *sc = pgx_schema_new();
+        pgx_schema_add(sc, "table", "a", "a", "CREATE TABLE a (id integer primary key, v text)", NULL);
+        pgx_schema_add(sc, "table", "k", "k", "CREATE TABLE k (x integer primary key, y integer)", NULL);
+        pgx_schema_add(sc, "trigger", "Trg_A", "a", "CREATE TRIGGER Trg_A AFTER INSERT ON a BEGIN UPDATE k SET y = y + 1; END", NULL);
+        pgx_schema_add(sc, "index", "Ix_A", "a", "CREATE INDEX Ix_A ON a(v)", NULL);
+        pgx_schema_finish(sc, NULL);
+        static const char *const seq[] = {
+            "CREATE TABLE a (id integer primary key, v text)", "CREATE TABLE k (x integer primary key, y integer)",
+            "CREATE TRIGGER Trg_A AFTER INSERT ON a BEGIN UPDATE k SET y = y + 1; END", "CREATE INDEX Ix_A ON a(v)",
+            "DROP INDEX ix_a", "DROP TABLE a", "CREATE TABLE a (id integer primary key, v text)",
+            "CREATE TRIGGER Trg_A AFTER INSERT ON a BEGIN UPDATE k SET y = y + 1; END", "DROP TRIGGER TRG_A",
+            "INSERT INTO k (y) VALUES (1)", "SELECT x FROM k LIMIT -1 OFFSET -1",
+        };
+        must("CREATE SCHEMA scn");
+        must("SET search_path = scn, pgplex");
+        CHECK(run_seq(sc, seq, (int)(sizeof seq / sizeof seq[0])));
+        pgx_translation t;
+        CHECK(pgx_translate(sc, "SELECT x FROM k LIMIT ? OFFSET ?", -1, &opts, &t, NULL, NULL) == 0);
+        const char *vals2[] = { "-1", "-5" };
+        PGresult *r = PQexecParams(conn, t.pg_sql, 2, NULL, vals2, NULL, NULL, 0);
+        CHECK(PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1);
+        if (PQresultStatus(r) != PGRES_TUPLES_OK) fprintf(stderr, "LIMIT -1: %s", PQresultErrorMessage(r));
+        PQclear(r);
+        pgx_translation_free(&t);
+        must("SET search_path = plex, pgplex");
+        must("DROP SCHEMA scn CASCADE");
+        pgx_schema_free(sc);
+    }
 
     /* micro-benchmark: translation only */
     struct timespec a, b;

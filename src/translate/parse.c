@@ -137,7 +137,8 @@ static int param_index(parser *p, token *t)
 {
     if (t->z[0] == '?') {
         if (t->n == 1) return ++p->nvar;
-        long v = strtol(t->z + 1, NULL, 10);
+        long v = 0;   /* tokens are not NUL-terminated: never read past t->n */
+        for (int i = 1; i < t->n && v <= 32766; i++) v = v * 10 + (t->z[i] - '0');
         if (v < 1 || v > 32766) perr(p, "variable number must be between ?1 and ?32766");
         if (v > p->nvar) p->nvar = (int)v;
         return (int)v;
@@ -394,7 +395,16 @@ static expr *parse_primary(parser *p)
     return e;
 }
 
+static expr *parse_unary1(parser *p);
 static expr *parse_unary(parser *p)
+{
+    if (++p->depth > TR_MAX_DEPTH) perr(p, "Expression tree is too large (maximum depth %d)", TR_MAX_DEPTH);
+    expr *e = parse_unary1(p);
+    p->depth--;
+    return e;
+}
+
+static expr *parse_unary1(parser *p)
 {
     token *t = CUR;
     if (t->type == TK_MINUS || t->type == TK_PLUS || t->type == TK_BITNOT) {
@@ -565,7 +575,16 @@ static rescol *result_cols(parser *p, int *n)
 
 static void from_list(parser *p, vec *v, int first_jt);
 
+static srcitem *table_item1(parser *p, int jt, vec *v);
 static srcitem *table_item(parser *p, int jt, vec *v)
+{
+    if (++p->depth > TR_MAX_DEPTH) perr(p, "Expression tree is too large (maximum depth %d)", TR_MAX_DEPTH);
+    srcitem *s = table_item1(p, jt, v);
+    p->depth--;
+    return s;
+}
+
+static srcitem *table_item1(parser *p, int jt, vec *v)
 {
     srcitem *s = ar_alloc(p->a, sizeof *s);
     s->jointype = jt;
@@ -717,7 +736,16 @@ static with *parse_with(parser *p)
     return w;
 }
 
+static select *parse_select1(parser *p);
 static select *parse_select(parser *p)
+{
+    if (++p->depth > TR_MAX_DEPTH) perr(p, "Expression tree is too large (maximum depth %d)", TR_MAX_DEPTH);
+    select *s = parse_select1(p);
+    p->depth--;
+    return s;
+}
+
+static select *parse_select1(parser *p)
 {
     select *s = ar_alloc(p->a, sizeof *s);
     if (is_kw(p, 0, K_WITH)) s->with = parse_with(p);
@@ -937,6 +965,15 @@ static void if_not_exists(parser *p, stmt *st)
     if (is_kw(p, 0, K_IF)) { p->pos++; expect_kw(p, K_NOT); expect_kw(p, K_EXISTS); st->ifne = 1; }
 }
 
+static const char *acat(arena *a, const char *x, const char *y)
+{
+    size_t n = strlen(x);
+    char *r = ar_alloc(a, n + strlen(y) + 1);
+    memcpy(r, x, n);
+    strcpy(r + n, y);
+    return r;
+}
+
 static fkey *fk_clause(parser *p)
 {
     fkey *f = ar_alloc(p->a, sizeof *f);
@@ -947,30 +984,28 @@ static fkey *fk_clause(parser *p)
         expect(p, TK_RP);
         f->cols = (const char **)v.v; f->ncols = v.n;
     }
-    jbuf b;
-    jb_init(&b);
+    const char *b = "";   /* arena, not a jbuf: a syntax error longjmps out of here */
     for (;;) {
         if (accept_kw(p, K_ON)) {
             int del = accept_kw(p, K_DELETE);
             if (!del) expect_kw(p, K_UPDATE);
-            jb_puts(&b, del ? " ON DELETE" : " ON UPDATE");
-            if (accept_kw(p, K_SET)) { if (accept_kw(p, K_NULL)) jb_puts(&b, " SET NULL"); else { expect_kw(p, K_DEFAULT); jb_puts(&b, " SET DEFAULT"); } }
-            else if (accept_kw(p, K_CASCADE)) jb_puts(&b, " CASCADE");
-            else if (accept_kw(p, K_RESTRICT)) jb_puts(&b, " RESTRICT");
-            else { expect_kw(p, K_NO); expect_kw(p, K_ACTION); jb_puts(&b, " NO ACTION"); }
+            b = acat(p->a, b, del ? " ON DELETE" : " ON UPDATE");
+            if (accept_kw(p, K_SET)) { if (accept_kw(p, K_NULL)) b = acat(p->a, b, " SET NULL"); else { expect_kw(p, K_DEFAULT); b = acat(p->a, b, " SET DEFAULT"); } }
+            else if (accept_kw(p, K_CASCADE)) b = acat(p->a, b, " CASCADE");
+            else if (accept_kw(p, K_RESTRICT)) b = acat(p->a, b, " RESTRICT");
+            else { expect_kw(p, K_NO); expect_kw(p, K_ACTION); b = acat(p->a, b, " NO ACTION"); }
         } else if (accept_kw(p, K_MATCH)) nm(p);
         else if (is_kw(p, 0, K_DEFERRABLE) || (is_kw(p, 0, K_NOT) && is_kw(p, 1, K_DEFERRABLE))) {
-            if (accept_kw(p, K_NOT)) jb_puts(&b, " NOT");
+            if (accept_kw(p, K_NOT)) b = acat(p->a, b, " NOT");
             p->pos++;
-            jb_puts(&b, " DEFERRABLE");
+            b = acat(p->a, b, " DEFERRABLE");
             if (accept_kw(p, K_INITIALLY)) {
-                if (accept_kw(p, K_DEFERRED)) jb_puts(&b, " INITIALLY DEFERRED");
-                else { expect_kw(p, K_IMMEDIATE); jb_puts(&b, " INITIALLY IMMEDIATE"); }
+                if (accept_kw(p, K_DEFERRED)) b = acat(p->a, b, " INITIALLY DEFERRED");
+                else { expect_kw(p, K_IMMEDIATE); b = acat(p->a, b, " INITIALLY IMMEDIATE"); }
             }
         } else break;
     }
-    f->actions = ar_strdup(p->a, b.p ? b.p : "");
-    jb_free(&b);
+    f->actions = b;
     return f;
 }
 

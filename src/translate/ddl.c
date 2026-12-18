@@ -338,10 +338,17 @@ static void trigger_select(tctx *c, stmt *b)
     terr(c, "unsupported: RAISE() inside an expression");
 }
 
+static const char *trg_fn(tctx *c, const char *name)
+{
+    char *r = ar_alloc(c->a, strlen(name) + 12);
+    strcpy(r, "pgplex_trg_");
+    strcat(r, name);
+    return r;
+}
+
 static void create_trigger(tctx *c, stmt *st, const tbl *t)
 {
-    char fn[300];
-    snprintf(fn, sizeof fn, "pgplex_trg_%s", st->name);
+    const char *fn = trg_fn(c, st->name);
     srcitem *items[2];
     int n = 0;
     if (st->trig_event != K_DELETE) items[n++] = pseudo_item(c, t, "new");
@@ -352,7 +359,8 @@ static void create_trigger(tctx *c, stmt *st, const tbl *t)
     res_expr(c, st->trig_when, outer);
     for (int i = 0; i < st->nbody; i++) tr_resolve(c, st->body[i], outer);
     if (c->touches_local) terr(c, "unsupported: trigger on a PostgreSQL table that touches local tables");
-    P(c, st->ifne ? "CREATE OR REPLACE FUNCTION " : "CREATE FUNCTION ");
+    /* OR REPLACE: DROP TABLE drops the trigger but leaves its function behind */
+    P(c, "CREATE OR REPLACE FUNCTION ");
     I(c, fn);
     P(c, "() RETURNS trigger LANGUAGE plpgsql AS $pgplex$ BEGIN ");
     if (st->trig_when) { P(c, "IF "); tr_expr(c, st->trig_when, T_BOOL); P(c, " THEN "); }
@@ -591,10 +599,10 @@ void tr_ddl(tctx *c, stmt *st)
         return;
     }
     case S_DROP: {
-        const char *tblname = st->name;
+        const char *tblname = st->name, *objname = st->name;   /* PG names are case-sensitive: use the created spelling */
         if (st->drop_kind == S_CREATE_INDEX || st->drop_kind == S_CREATE_TRIGGER) {
             const sobj *o = schema_obj(c->s, st->name);
-            if (o) tblname = o->tbl_name;
+            if (o) { tblname = o->tbl_name; objname = o->name; }
         }
         const tbl *t = schema_tbl(c->s, tblname);
         if ((st->drop_kind == S_CREATE_INDEX || st->drop_kind == S_CREATE_TRIGGER) && tblname == st->name) t = NULL;
@@ -603,6 +611,7 @@ void tr_ddl(tctx *c, stmt *st)
             break;
         }
         if (t) tr_touch_table(c, t->pub.name, 0); else c->touches_pg = 1;
+        if (t && (st->drop_kind == S_CREATE_TABLE || st->drop_kind == S_CREATE_VIEW)) objname = t->pub.name;
         switch (st->drop_kind) {
         case S_CREATE_TABLE: P(c, t && t->content ? "DROP VIEW " : "DROP TABLE "); break;
         case S_CREATE_INDEX: P(c, "DROP INDEX "); break;
@@ -612,11 +621,9 @@ void tr_ddl(tctx *c, stmt *st)
         if (st->ifexists) P(c, "IF EXISTS ");
         if (st->drop_kind == S_CREATE_TRIGGER) {
             /* the trigger goes with its function */
-            char fn[300];
-            snprintf(fn, sizeof fn, "pgplex_trg_%s", st->name);
-            I(c, fn);
+            I(c, trg_fn(c, objname));
             P(c, "() CASCADE");
-        } else I(c, st->drop_kind == S_CREATE_TABLE && t ? t->pub.name : st->name);
+        } else I(c, objname);
         break;
     }
     }

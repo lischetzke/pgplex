@@ -115,6 +115,7 @@ static void emit_number(tctx *c, const char *z, int n, int isfloat)
         unsigned long long v = 0;
         for (int i = 2; i < n; i++) {
             int ch = z[i], d = ch <= '9' ? ch - '0' : (ch | 32) - 'a' + 10;
+            if (ch == '_') continue;   /* digit separator */
             v = v * 16 + (unsigned)d;
         }
         jb_printf(OUT, "%lld", (long long)v);   /* SQLite: hex literals are 64-bit two's complement */
@@ -341,6 +342,13 @@ static int emit_col(tctx *c, expr *e)
 /* ---- operators ---- */
 static int numeric(int t) { return t == T_INT || t == T_REAL; }
 
+/* SQLite affinity: only columns and CASTs have one (COLLATE keeps it) */
+static int has_affinity(const expr *e)
+{
+    while (e->kind == E_COLLATE || e->kind == E_ALIAS) e = e->a;
+    return (e->kind == E_COL && e->src) || e->kind == E_CAST;
+}
+
 /* operand targets for a comparison of a and b (SQLite affinity rules, PG type checks) */
 static void cmp_targets(expr *a, expr *b, int *ta, int *tb)
 {
@@ -350,8 +358,9 @@ static void cmp_targets(expr *a, expr *b, int *ta, int *tb)
     if (sb == T_BOOL && sa != T_BOOL && sa != T_UNK && sa != T_NULL && sa != T_ANY) *tb = T_INT;
     if (b->kind == E_BOOLLIT && sa != T_BOOL) *tb = T_INT;
     if (a->kind == E_BOOLLIT && sb != T_BOOL) *ta = T_INT;
-    if (sa == T_TEXT && (numeric(sb) || sb == T_BOOL)) *ta = W_NUM;
-    if (sb == T_TEXT && (numeric(sa) || sa == T_BOOL)) *tb = W_NUM;
+    /* TEXT column vs a number without affinity: SQLite compares as text, else numerically */
+    if (sa == T_TEXT && (numeric(sb) || sb == T_BOOL)) { if (has_affinity(a) && !has_affinity(b)) *tb = T_TEXT; else *ta = W_NUM; }
+    if (sb == T_TEXT && (numeric(sa) || sa == T_BOOL)) { if (has_affinity(b) && !has_affinity(a)) *ta = T_TEXT; else *tb = W_NUM; }
     if (sa == T_STRLIT && !a->numlit && (numeric(sb) || sb == T_BOOL)) *tb = T_TEXT;
     if (sb == T_STRLIT && !b->numlit && (numeric(sa) || sa == T_BOOL)) *ta = T_TEXT;
 }
@@ -1052,12 +1061,18 @@ static int is_neg_lit(expr *e)
 
 static void emit_limit(tctx *c, expr *limit, expr *offset)
 {
+    /* SQLite: a negative LIMIT means no limit, a negative OFFSET means 0; PG rejects both */
     if (limit) {
         P(c, " LIMIT ");
         if (is_neg_lit(limit)) P(c, "ALL");
-        else EX(c, limit, T_INT, 0);
+        else if (limit->kind == E_INT) EX(c, limit, T_INT, 0);
+        else { P(c, "NULLIF(GREATEST("); EX(c, limit, T_INT | W_BIG, 0); P(c, ", -1::bigint), -1)"); }
     }
-    if (offset) { P(c, " OFFSET "); EX(c, offset, T_INT, 0); }
+    if (offset && !is_neg_lit(offset)) {
+        P(c, " OFFSET ");
+        if (offset->kind == E_INT) EX(c, offset, T_INT, 0);
+        else { P(c, "GREATEST("); EX(c, offset, T_INT | W_BIG, 0); P(c, ", 0::bigint)"); }
+    }
 }
 
 /* tgt: per result column target type (INSERT ... SELECT), or NULL */
@@ -1281,27 +1296,9 @@ static void emit_insert(tctx *c, stmt *st, int *rowid_out)
             nkeys++;
         }
     }
-    if (nkeys > 1) {
-        if (st->sel || st->nrows != 1 || st->with) terr(c, "unsupported: INSERT OR REPLACE with several unique keys and more than one row");
-        P(c, "WITH \"pgplex_replace\" AS (DELETE FROM ");
-        tr_table_name(c, st->target->db, t->pub.name);
-        P(c, " WHERE ");
-        int nk = 0;
-        for (int k = 0; k < t->nuniq; k++) {
-            if (!uniq_covered(t, &t->uniq[k], cols, n)) continue;
-            if (nk++) P(c, " OR ");
-            P(c, "(");
-            for (int j = 0; j < t->uniq[k].ncols; j++) {
-                if (j) P(c, " AND ");
-                I(c, t->uniq[k].cols[j]);
-                P(c, " = ");
-                for (int i = 0; i < n; i++)
-                    if (ci_eq(pgc[i], t->uniq[k].cols[j])) { EX(c, st->values[0][i], tgt[i], L_CMP + 1); break; }
-            }
-            P(c, ")");
-        }
-        P(c, ") ");
-    }
+    /* a single statement cannot replace rows on two keys: a DELETE in a CTE is not visible to the
+     * INSERT's unique check, so PG would report the conflict SQLite resolves */
+    if (nkeys > 1) terr(c, "unsupported: INSERT OR REPLACE that can conflict on several unique keys");
     if (st->with) emit_with(c, st->with);
     P(c, "INSERT INTO ");
     tr_table_name(c, st->target->db, t->pub.name);

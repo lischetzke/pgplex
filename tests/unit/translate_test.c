@@ -49,6 +49,8 @@ static void schema(void)
     add("trigger", "trg", "t", "CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO f(docid, title) VALUES (new.rowid, new.title); END");
     add("table", "sqlite_sequence", "sqlite_sequence", "CREATE TABLE sqlite_sequence(name,seq)");
     add("index", "auto", "t", NULL);
+    add("index", "Ix_Mixed", "t", "CREATE INDEX Ix_Mixed ON t(r)");
+    add("trigger", "Trg_Mixed", "u", "CREATE TRIGGER Trg_Mixed AFTER DELETE ON u BEGIN DELETE FROM k WHERE x = old.a; END");
     CHECK(pgx_schema_finish(S, NULL) == 0);
 }
 
@@ -332,11 +334,9 @@ static void test_dml(void)
     CHECK_STR(T("REPLACE INTO t (id, n) VALUES (?, ?)"),
               "INSERT INTO \"t\" (\"id\", \"n\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\", \"n\" = EXCLUDED.\"n\", "
               "\"r\" = EXCLUDED.\"r\", \"b\" = EXCLUDED.\"b\", \"flag\" = EXCLUDED.\"flag\", \"title\" = EXCLUDED.\"title\", \"d\" = EXCLUDED.\"d\" RETURNING \"id\"");
+    /* two keys: PG cannot replace on both in one statement (a DELETE CTE is not seen by the unique check) */
     CHECK_STR(T("INSERT OR REPLACE INTO k (x, y, z) VALUES (?, 2, ?)"),
-              "WITH \"pgplex_replace\" AS (DELETE FROM \"k\" WHERE (\"x\" = $1) OR (\"z\" = $2)) INSERT INTO \"k\" (\"x\", \"y\", \"z\") VALUES ($3, 2, $4) RETURNING \"x\"");
-    CHECK(R.n_pg_params == 4 && R.param_map[0] == 1 && R.param_map[1] == 2 && R.param_map[2] == 1 && R.param_map[3] == 2);
-    CHECK_STR(T("INSERT OR REPLACE INTO k (x, y, z) VALUES (1, 2, 3), (4, 5, 6)"),
-              "error: unsupported: INSERT OR REPLACE with several unique keys and more than one row");
+              "error: unsupported: INSERT OR REPLACE that can conflict on several unique keys");
     CHECK_STR(T("INSERT OR REPLACE INTO u (b) VALUES ('x')"), "INSERT INTO \"u\" (\"b\") VALUES ('x') RETURNING \"_rowid\"");
     /* upsert */
     CHECK_STR(T("INSERT INTO u (a, b) VALUES (:a, :b) ON CONFLICT (a) DO UPDATE SET b = excluded.b || u.b WHERE u.a > 0"),
@@ -462,7 +462,7 @@ static void test_ddl(void)
     /* triggers */
     CHECK_STR(T("CREATE TRIGGER tg AFTER UPDATE OF title, n ON t WHEN new.n IN (1, 2) BEGIN "
                 "INSERT INTO f(docid, title) VALUES(new.rowid, new.title); DELETE FROM f WHERE docid = old.rowid; END"),
-              "CREATE FUNCTION \"pgplex_trg_tg\"() RETURNS trigger LANGUAGE plpgsql AS $pgplex$ BEGIN IF NEW.\"n\" IN (1, 2) THEN "
+              "CREATE OR REPLACE FUNCTION \"pgplex_trg_tg\"() RETURNS trigger LANGUAGE plpgsql AS $pgplex$ BEGIN IF NEW.\"n\" IN (1, 2) THEN "
               "INSERT INTO \"f\" (\"docid\", \"title\") VALUES (NEW.\"id\", NEW.\"title\"); DELETE FROM \"f\" WHERE \"f\".\"docid\" = OLD.\"id\"; "
               "END IF; RETURN NULL; END $pgplex$;\n"
               "CREATE TRIGGER \"tg\" AFTER UPDATE OF \"title\", \"n\" ON \"t\" FOR EACH ROW EXECUTE FUNCTION \"pgplex_trg_tg\"()");
@@ -585,6 +585,53 @@ static void test_params_tail_errors(void)
               "error: unsupported: ON CONFLICT DO UPDATE without a conflict target");
 }
 
+/* defects found in review; each case failed before its fix */
+static void test_review(void)
+{
+    /* tokens are not NUL-terminated: nbytes ends the statement, digits after it are not read */
+    const char *sql = "SELECT name, count(*) FROM t GROUP BY 10";
+    pgx_translation r;
+    char *err = NULL;
+    CHECK(pgx_translate(S, sql, (int)strlen(sql) - 1, NULL, &r, NULL, &err) == 0);
+    CHECK_STR(r.pg_sql, "SELECT \"t\".\"name\", count(*) FROM \"t\" GROUP BY 1");
+    pgx_translation_free(&r);
+    sql = "SELECT ?12 FROM t";
+    CHECK(pgx_translate(S, sql, 9, NULL, &r, NULL, &err) == 0 && r.n_sqlite_params == 1);
+    pgx_translation_free(&r);
+    /* hex literal with digit separators */
+    CHECK_STR(T("SELECT 0x1_0 FROM t"), "SELECT 16 FROM \"t\"");
+    /* DROP uses the name as created: PG identifiers are case-sensitive */
+    CHECK_STR(T("DROP INDEX ix_mixed"), "DROP INDEX \"Ix_Mixed\"");
+    CHECK_STR(T("DROP TRIGGER TRG_MIXED"), "DROP FUNCTION \"pgplex_trg_Trg_Mixed\"() CASCADE");
+    CHECK_STR(T("DROP VIEW V"), "DROP VIEW \"v\"");
+    /* negative LIMIT / OFFSET (literal or bound) mean "no limit" / 0 in SQLite; PG rejects them */
+    CHECK_STR(T("SELECT n FROM t LIMIT ? OFFSET ?"),
+              "SELECT \"t\".\"n\" FROM \"t\" LIMIT NULLIF(GREATEST($1::bigint, -1::bigint), -1) OFFSET GREATEST($2::bigint, 0::bigint)");
+    CHECK_STR(T("SELECT n FROM t LIMIT 3 OFFSET -1"), "SELECT \"t\".\"n\" FROM \"t\" LIMIT 3");
+    /* TEXT column vs a number without affinity compares as text; vs a numeric column, as numbers */
+    CHECK_STR(T("SELECT 1 FROM t WHERE title > 3 AND 5 = title AND title = n + 1 AND title = n"),
+              "SELECT 1 FROM \"t\" WHERE \"t\".\"title\" > '3' AND '5' = \"t\".\"title\" AND \"t\".\"title\" = (\"t\".\"n\" + 1)::text "
+              "AND sqlite_cast_numeric(\"t\".\"title\") = \"t\".\"n\"");
+    /* nesting is bounded instead of overflowing the stack */
+    char *deep = malloc(200100), *o = deep;
+    o += sprintf(o, "SELECT ");
+    for (int i = 0; i < 100000; i++) *o++ = '(';
+    *o++ = '1';
+    for (int i = 0; i < 100000; i++) *o++ = ')';
+    strcpy(o, " FROM t");
+    CHECK_STR(T(deep), "error: Expression tree is too large (maximum depth 400)");
+    o = deep + sprintf(deep, "SELECT 1 FROM t WHERE n");
+    for (int i = 0; i < 2000; i++) o += sprintf(o, " OR n");
+    CHECK_STR(T(deep), "error: Expression tree is too large (maximum depth 400)");
+    o = deep;
+    for (int i = 0; i < 2000; i++) o += sprintf(o, "SELECT * FROM (");
+    o += sprintf(o, "SELECT n FROM t");
+    for (int i = 0; i < 2000; i++) *o++ = ')';
+    *o = 0;
+    CHECK_STR(T(deep), "error: Expression tree is too large (maximum depth 400)");
+    free(deep);
+}
+
 int main(void)
 {
     schema();
@@ -596,6 +643,7 @@ int main(void)
     test_ddl();
     test_bookkeeping();
     test_params_tail_errors();
+    test_review();
     pgx_translation_free(&R);
     pgx_schema_free(S);
     TEST_DONE();

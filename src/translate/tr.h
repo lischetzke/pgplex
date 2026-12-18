@@ -8,6 +8,9 @@
 #include "translate/translate.h"
 
 /* ---- arena: everything of one translation (or one schema) is freed at once ---- */
+/* recursion over the AST is bounded: the worst case (nested parentheses) then needs about 90 KB of
+ * stack, below musl's 128 KB default thread stack */
+#define TR_MAX_DEPTH 400
 typedef struct ablock ablock;
 typedef struct { ablock *head; } arena;
 void *ar_alloc(arena *a, size_t n);              /* zeroed */
@@ -332,6 +335,7 @@ typedef struct parser {
     jmp_buf jb;
     char err[256];
     int nvar;            /* highest SQLite parameter index */
+    int depth;           /* expression nesting, bounded so deep input cannot overflow the stack */
     const char **vnames; int nvnames, capvnames;   /* named parameters, index = position + 1 */
     int *vidx;
 } parser;
@@ -398,6 +402,7 @@ typedef struct tctx {
     int no_anyvalue;     /* emitting WHERE/GROUP BY/ON: bare columns are not wrapped */
     int noqual;          /* DDL expressions: columns unqualified */
     int nsub;            /* generated alias counter */
+    int depth;           /* res_expr() nesting: bounds every later walk of the same tree */
     char err[256];
     jmp_buf *jb;
 } tctx;
