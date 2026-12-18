@@ -25,7 +25,7 @@ static int ptype(const char *pg_type)
 
 int mig_table_copied(const pgx_schema *s, const pgx_table *t)
 {
-    (void)s;
+    if (mig_vtab_shadow(s, t->name, NULL)) return 0;
     return t->kind == PGX_TABLE_ORDINARY || t->kind == PGX_TABLE_RTREE || t->kind == PGX_TABLE_FTS4;
 }
 
@@ -221,25 +221,6 @@ static char *sqlite_select(sqlite3 *db, const pgx_table *t)
     sqlite3_free(q);
     sqlite3_free(src);
     return jb_take(&b);
-}
-
-void mig_check_source_columns(sqlite3 *db, const pgx_table *t)
-{
-    if (t->kind == PGX_TABLE_FTS4) return;
-    char *q = sqlite3_mprintf("SELECT name FROM pragma_table_info(%Q)", t->name);
-    sqlite3_stmt *st = NULL;
-    if (pgplex_real_sqlite3_prepare_v2(db, q, -1, &st, NULL)) mig_die("%s: %s", q, pgplex_real_sqlite3_errmsg(db));
-    sqlite3_free(q);
-    while (pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
-        const char *c = (const char *)pgplex_real_sqlite3_column_text(st, 0);
-        int known = 0;
-        for (int i = 0; i < t->ncols && !known; i++) known = !strcasecmp(c, t->cols[i].name);
-        if (!known && !g_opt.force) mig_die("column %s.%s is not in this Plex version's schema; --force drops it", t->name, c);
-        if (!known) mig_log("  dropping column %s.%s (--force)", t->name, c);
-    }
-    pgplex_real_sqlite3_finalize(st);
-    for (int i = 0; i < t->ncols; i++)
-        if (!has_column(db, t->name, t->cols[i].name)) mig_log("  %s.%s is missing in the source: NULL", t->name, t->cols[i].name);
 }
 
 /* PG column list matching sqlite_select(): the rowid column only when it is not one of cols */

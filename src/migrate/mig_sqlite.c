@@ -145,21 +145,35 @@ static void backup_copy(const char *src, const char *dst)
     pgplex_real_sqlite3_close(d);
 }
 
-/* Tables pgplex keeps in PG, plus the FTS4 shadow tables that SQLite manages for them. */
-static int emptied_in_shadow(const pgx_schema *s, const char *name)
+int mig_vtab_shadow(const pgx_schema *s, const char *name, int *kind)
 {
-    const pgx_table *t = pgx_schema_table(s, name);
-    if (t && t->kind != PGX_TABLE_LOCAL) return 1;
-    static const char *sfx[] = {"_content", "_segments", "_segdir", "_docsize", "_stat"};
+    static const char *fts[] = {"_content", "_segments", "_segdir", "_docsize", "_stat"};
+    static const char *rtree[] = {"_node", "_rowid", "_parent"};
     for (int i = 0; i < pgx_schema_ntables(s); i++) {
-        const pgx_table *f = pgx_schema_table_at(s, i);
-        if (f->kind != PGX_TABLE_FTS4) continue;
-        size_t fl = strlen(f->name);
-        if (strncasecmp(name, f->name, fl)) continue;
-        for (int k = 0; k < 5; k++)
-            if (!strcasecmp(name + fl, sfx[k])) return 1;
+        const pgx_table *v = pgx_schema_table_at(s, i);
+        if (v->kind != PGX_TABLE_FTS4 && v->kind != PGX_TABLE_RTREE) continue;
+        size_t vl = strlen(v->name);
+        if (strncasecmp(name, v->name, vl)) continue;
+        const char **sfx = v->kind == PGX_TABLE_FTS4 ? fts : rtree;
+        int n = v->kind == PGX_TABLE_FTS4 ? 5 : 3;
+        for (int k = 0; k < n; k++)
+            if (!strcasecmp(name + vl, sfx[k])) {
+                if (kind) *kind = v->kind;
+                return 1;
+            }
     }
     return 0;
+}
+
+/* Tables whose rows live in PostgreSQL, plus the FTS4 shadow tables that SQLite manages for them
+ * (FTS4 cannot be emptied through the module: its tokenizer is in Plex's binary). Rtree tables
+ * are emptied through the module so their node tables stay consistent. */
+static int emptied_in_shadow(const pgx_schema *s, const char *name)
+{
+    int kind = 0;
+    if (mig_vtab_shadow(s, name, &kind)) return kind == PGX_TABLE_FTS4;
+    const pgx_table *t = pgx_schema_table(s, name);
+    return t && t->kind != PGX_TABLE_LOCAL && t->kind != PGX_TABLE_FTS4;
 }
 
 void mig_make_shadow(const char *src, const char *dst, const pgx_schema *s)
@@ -188,8 +202,8 @@ void mig_make_shadow(const char *src, const char *dst, const pgx_schema *s)
         sqlite3_free(q);
     }
     pgplex_real_sqlite3_finalize(st);
-    pgplex_real_sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'",
-                                   -1, &st, NULL);
+    pgplex_real_sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND "
+                                       "(sql NOT LIKE 'CREATE VIRTUAL%' OR sql LIKE '%USING rtree%')", -1, &st, NULL);
     while (pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
         const char *name = (const char *)pgplex_real_sqlite3_column_text(st, 0);
         if (!emptied_in_shadow(s, name)) continue;

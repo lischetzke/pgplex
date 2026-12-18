@@ -149,66 +149,39 @@ static void prepare_target_schema(PGconn *pg, const char *schema)
 
 /* ---- sqlite-to-pgplex ---- */
 
-static int src_has_table(sqlite3 *db, const pgx_table *t)
-{
-    char *name = t->kind == PGX_TABLE_FTS4 ? sqlite3_mprintf("%s_content", t->name) : sqlite3_mprintf("%s", t->name);
-    int ok = sqlite3_table_column_metadata(db, "main", name, NULL, NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
-    sqlite3_free(name);
-    return ok;
-}
-
-/* The schema comes from schema_file (the data file itself, or a template made by this image's
- * Plex when the data file's schema cannot be trusted, as with plex-postgresql's files). */
-static void sqlite_to_pgplex_one(PGconn *pg, target *t, const char *schema_file)
+static void sqlite_to_pgplex_one(PGconn *pg, target *t)
 {
     mig_log("%s: %s -> schema %s", t->what, t->path, t->schema);
     if (!exists(t->path)) mig_die("%s not found", t->path);
     quiesce(t->path);
     sqlite3 *db = mig_sqlite_open(t->path, 1);
     if (mig_sqlite_check(db, 0)) mig_die("%s fails integrity_check: repair it first (e.g. with DBRepair)", t->path);
-    sqlite3 *sdb = schema_file ? mig_sqlite_open(schema_file, 1) : db;
-    pgx_schema *s = mig_sqlite_schema(sdb);
+    pgx_schema *s = mig_sqlite_schema(db);
     prepare_target_schema(pg, t->schema);
 
     mig_pg_exec(pg, "BEGIN");
-    mig_pg_create(pg, t->schema, sdb, s, 1);
+    mig_pg_create(pg, t->schema, db, s, 1);
     int64_t total = 0;
     for (int i = 0; i < pgx_schema_ntables(s); i++) {
         const pgx_table *tb = pgx_schema_table_at(s, i);
         if (!mig_table_copied(s, tb)) continue;
-        if (schema_file) {
-            if (!src_has_table(db, tb)) { mig_log("  %s: not in the source, left empty", tb->name); continue; }
-            mig_check_source_columns(db, tb);
-        }
         int64_t n = mig_copy_sqlite_to_pg(db, pg, t->schema, tb);
         total += n;
         if (g_opt.verbose || n > 10000) mig_log("  %s: %lld rows", tb->name, (long long)n);
     }
-    mig_pg_create(pg, t->schema, sdb, s, 2);
+    mig_pg_create(pg, t->schema, db, s, 2);
     mig_pg_reset_sequences(pg, t->schema, s, db);
     mig_pg_exec(pg, "COMMIT");
     mig_log("  copied %lld rows", (long long)total);
 
-    int bad = 0;
-    for (int i = 0; i < pgx_schema_ntables(s); i++) {
-        const pgx_table *tb = pgx_schema_table_at(s, i);
-        if (!mig_table_copied(s, tb) || (schema_file && !src_has_table(db, tb))) continue;
-        int64_t ns = 0, np = 0;
-        uint64_t hs = mig_hash_sqlite(db, tb, &ns), hp = mig_hash_pg(pg, t->schema, tb, &np);
-        if (hs != hp || ns != np) {
-            mig_log("  MISMATCH %s: SQLite %lld rows, PostgreSQL %lld rows", tb->name, (long long)ns, (long long)np);
-            bad++;
-        }
-    }
-    if (bad) mig_die("verification failed: %s was left unchanged", t->path);
+    if (verify(db, pg, t->schema, s)) mig_die("verification failed: %s was left unchanged", t->path);
     mig_log("  verified: every table matches");
     pgplex_real_sqlite3_close(db);
-    if (schema_file) pgplex_real_sqlite3_close(sdb);
 
     char shadow[1100];
     snprintf(shadow, sizeof shadow, "%s.pgplex-new", t->path);
-    mig_make_shadow(schema_file ? schema_file : t->path, shadow, s);
-    swap_in(t->path, shadow, schema_file ? "plexpg" : "pre-pgplex");
+    mig_make_shadow(t->path, shadow, s);
+    swap_in(t->path, shadow, "pre-pgplex");
     pgx_schema_free(s);
 }
 
@@ -253,34 +226,44 @@ static char *pg_migrations(PGconn *pg, const char *schema)
     return jb_take(&q);
 }
 
-static void plexpg_to_pgplex_library(PGconn *pg, target *t, const char *tpl)
+/* plex-postgresql keeps both databases in one schema: the library's tables plus the rows of
+ * blobs.db's `blobs` table. Checks it and moves it aside when its name is one pgplex uses.
+ * Returns the schema to read from. */
+static const char *plexpg_source(PGconn *pg, const char *tpl)
 {
-    mig_log("library: plex-postgresql schema %s -> schema %s", opt_src_schema, t->schema);
-    if (!exists(t->path)) mig_die("%s not found", t->path);
-    quiesce(t->path);
-    sqlite3 *sdb = mig_sqlite_open(tpl, 1);
-    pgx_schema *s = mig_sqlite_schema(sdb);
-
+    static char renamed[128];
+    const pgplex_config *cfg = pgplex_cfg();
     const char *src = opt_src_schema;
     if (mig_pg_schema_state(pg, src) != 2) mig_die("schema %s has no plex-postgresql tables", src);
     /* Plex cannot run on a schema older or newer than its own */
+    sqlite3 *sdb = mig_sqlite_open(tpl, 1);
     char *want = mig_sqlite_migrations(sdb), *have = pg_migrations(pg, src);
+    pgplex_real_sqlite3_close(sdb);
     if (strcmp(want, have))
         mig_die("plex-postgresql's database is at a different Plex schema version than this image's Plex %s: "
                 "run this image's Plex version with plex-postgresql first, or use the matching pgplex release",
                 PGPLEX_PLEX_VERSION);
     free(want);
     free(have);
+    if (strcmp(src, cfg->pg_schema) && strcmp(src, cfg->pg_blobs_schema)) return src;
+    snprintf(renamed, sizeof renamed, "%s_plexpg", src);
+    if (mig_pg_schema_state(pg, renamed)) mig_die("schema %s already exists; drop it or pass --src-schema %s", renamed, renamed);
+    rename_schema(pg, src, renamed);
+    mig_log("renamed plex-postgresql's schema %s to %s (kept as a backup)", src, renamed);
+    return renamed;
+}
 
-    char renamed[128];
-    if (!strcmp(src, t->schema)) {
-        /* same name as the target: keep plex-postgresql's schema under a new name */
-        snprintf(renamed, sizeof renamed, "%s_plexpg", src);
-        if (mig_pg_schema_state(pg, renamed)) mig_die("schema %s already exists; drop it or pass --src-schema %s", renamed, renamed);
-        rename_schema(pg, src, renamed);
-        mig_log("  renamed plex-postgresql's schema %s to %s (kept as backup)", src, renamed);
-        src = renamed;
-    }
+/* library: every table from plex-postgresql's schema except blobs.db's `blobs`.
+ * blobs: `blobs` from there, the rest as this Plex creates it (plex-postgresql dropped the
+ * blobs.db copies of accounts and preferences). */
+static void plexpg_to_pgplex_one(PGconn *pg, target *t, const char *tpl, const char *src)
+{
+    int is_blobs = !strcmp(t->what, "blobs");
+    mig_log("%s: plex-postgresql schema %s -> schema %s", t->what, src, t->schema);
+    if (!exists(t->path)) mig_die("%s not found", t->path);
+    quiesce(t->path);
+    sqlite3 *sdb = mig_sqlite_open(tpl, 1);
+    pgx_schema *s = mig_sqlite_schema(sdb);
     prepare_target_schema(pg, t->schema);
 
     mig_pg_exec(pg, "BEGIN");
@@ -289,10 +272,13 @@ static void plexpg_to_pgplex_library(PGconn *pg, target *t, const char *tpl)
     for (int i = 0; i < pgx_schema_ntables(s); i++) {
         const pgx_table *tb = pgx_schema_table_at(s, i);
         if (!mig_table_copied(s, tb) || tb->kind == PGX_TABLE_FTS4) continue;
-        total += mig_copy_pg_to_pg(pg, src, pg, t->schema, tb);
+        int from_pg = is_blobs == !strcasecmp(tb->name, "blobs");
+        if (from_pg) total += mig_copy_pg_to_pg(pg, src, pg, t->schema, tb);
+        else if (is_blobs) total += mig_copy_sqlite_to_pg(sdb, pg, t->schema, tb);
     }
-    for (size_t i = 0; i < sizeof fts_fill / sizeof *fts_fill; i++)
-        if (pgx_schema_table(s, fts_fill[i].table)) mig_pg_exec(pg, fts_fill[i].sql);
+    if (!is_blobs)
+        for (size_t i = 0; i < sizeof fts_fill / sizeof *fts_fill; i++)
+            if (pgx_schema_table(s, fts_fill[i].table)) mig_pg_exec(pg, fts_fill[i].sql);
     mig_pg_create(pg, t->schema, sdb, s, 2);
     mig_pg_reset_sequences(pg, t->schema, s, NULL);
     mig_pg_exec(pg, "COMMIT");
@@ -303,7 +289,9 @@ static void plexpg_to_pgplex_library(PGconn *pg, target *t, const char *tpl)
     for (int i = 0; i < pgx_schema_ntables(s); i++) {
         const pgx_table *tb = pgx_schema_table_at(s, i);
         if (!mig_table_copied(s, tb) || tb->kind == PGX_TABLE_FTS4) continue;
-        int64_t a = mig_pg_count(pg, src, tb->name), b = mig_pg_count(pg, t->schema, tb->name);
+        int from_pg = is_blobs == !strcasecmp(tb->name, "blobs");
+        int64_t a = from_pg ? mig_pg_count(pg, src, tb->name) : is_blobs ? mig_sqlite_count(sdb, tb->name) : 0;
+        int64_t b = mig_pg_count(pg, t->schema, tb->name);
         if (a >= 0 && a != b) { mig_log("  MISMATCH %s: %lld vs %lld rows", tb->name, (long long)a, (long long)b); bad++; }
     }
     if (bad) mig_die("verification failed");
@@ -482,16 +470,15 @@ int main(int argc, char **argv)
     PGconn *pg = mig_pg_connect(opt_pg);
     if (!strcmp(cmd, "sqlite-to-pgplex")) {
         mig_pg_install_runtime(pg);
-        for (int i = 0; i < n; i++) sqlite_to_pgplex_one(pg, &t[i], NULL);
+        for (int i = 0; i < n; i++) sqlite_to_pgplex_one(pg, &t[i]);
     } else if (!strcmp(cmd, "plexpg-to-pgplex")) {
         mig_pg_install_runtime(pg);
         /* plex-postgresql moves only the library; its blobs.db is still a plain SQLite file */
         /* plex-postgresql's SQLite files carry its own schema, without Plex's virtual tables: the
          * schema comes from a fresh database made by this image's Plex (both files share it) */
         const char *tpl = opt_template ? opt_template : mig_plex_template();
-        for (int i = 0; i < n; i++)
-            if (!strcmp(t[i].what, "library")) plexpg_to_pgplex_library(pg, &t[i], tpl);
-            else sqlite_to_pgplex_one(pg, &t[i], tpl);
+        const char *src = plexpg_source(pg, tpl);
+        for (int i = 0; i < n; i++) plexpg_to_pgplex_one(pg, &t[i], tpl, src);
     } else if (!strcmp(cmd, "pgplex-to-sqlite")) {
         for (int i = 0; i < n; i++) pgplex_to_sqlite_one(pg, &t[i]);
     } else if (!strcmp(cmd, "verify")) {

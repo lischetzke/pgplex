@@ -56,5 +56,31 @@ services:
     volumes:
       - ./data/e2e/config:/config
       - ${MEDIA_DIR:-D:/media}:/data/tv/My Status as an Assassin Obviously Exceeds the Hero's:ro
+  # plex-postgresql (cgnl), to produce and check databases in its format
+  plexpg:
+    profiles: [plexpg]
+    image: ${PLEXPG_IMAGE:-ghcr.io/cgnl/plex-postgresql-linuxserver:v1.3.27}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Berlin
+      - VERSION=docker
+      - PLEX_PG_HOST=postgres
+      - PLEX_PG_PORT=5432
+      - PLEX_PG_DATABASE=plex
+      - PLEX_PG_USER=plex
+      - PLEX_PG_PASSWORD=plex-test
+      - PLEX_PG_SCHEMA=plex
+      - PLEX_PG_LOG_LEVEL=ERROR
+      - PLEX_SQLITE_SOURCE=${PLEXPG_SOURCE:-}
+    ports:
+      - "32411:32400"
+    volumes:
+      - ./data/e2e/config:/config
+      - ./data/e2e/source-db:/source-db
+      - ${MEDIA_DIR:-D:/media}:/data/tv/My Status as an Assassin Obviously Exceeds the Hero's:ro
 volumes:
   pgdata:
