@@ -239,6 +239,10 @@ static int retryable_type_error(const char *st)
                   !strcmp(st, "22P02"));
 }
 
+/* "cached plan must not change result type": a table changed under a cached statement
+ * (Plex's migrations add columns; another process may have run the DDL) */
+static int stale_plan(const char *st) { return st && !strcmp(st, "0A000"); }
+
 static Oid bind_oid(const pgx_bindval *b, int typed)
 {
     switch (b->type) {
@@ -287,7 +291,8 @@ static PGresult *run_once(pgx_stmt *s, int typed, int *rc, const char **sqlstate
     ExecStatusType st = PQresultStatus(r);
     if (st == PGRES_TUPLES_OK || st == PGRES_COMMAND_OK) return r;
     *sqlstate = PQresultErrorField(r, PG_DIAG_SQLSTATE);
-    if (typed || !retryable_type_error(*sqlstate)) *rc = pgx_error_from_pg(c, r, "execute");
+    if (stale_plan(*sqlstate)) *rc = SQLITE_SCHEMA;   /* run_protected prepares again */
+    else if (typed || !retryable_type_error(*sqlstate)) *rc = pgx_error_from_pg(c, r, "execute");
     else *rc = SQLITE_ERROR;
     PQclear(r);
     return NULL;
@@ -302,6 +307,12 @@ static PGresult *run_protected(pgx_stmt *s, int *rc)
     if (sp && (*rc = pgx_exec_simple(c, "SAVEPOINT pgplex_s", "savepoint"))) return NULL;
     const char *state = NULL;
     PGresult *r = run_once(s, 0, rc, &state);
+    if (!r && *rc == SQLITE_SCHEMA) {
+        if (sp) pgx_exec_simple(c, "ROLLBACK TO SAVEPOINT pgplex_s", "rollback to savepoint");
+        PGLOG(PGL_DEBUG, "pg", "schema changed under cached statements: preparing again");
+        pgx_pc_forget(c, 1);
+        r = run_once(s, 0, rc, &state);
+    }
     if (!r && *rc == SQLITE_ERROR && retryable_type_error(state)) {
         /* PG could not infer a parameter type (or the value did not fit the inferred one):
          * retry with types taken from the bound values. */
@@ -310,6 +321,7 @@ static PGresult *run_protected(pgx_stmt *s, int *rc)
         pgx_metric_retyped(c->dbtag);
         r = run_once(s, 1, rc, &state);
     }
+    if (!r && *rc == SQLITE_SCHEMA) pgx_set_error(c, SQLITE_SCHEMA, "pgplex: database schema has changed");
     if (sp) {
         if (r) pgx_exec_simple(c, "RELEASE SAVEPOINT pgplex_s", "release savepoint");
         else {

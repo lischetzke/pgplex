@@ -134,6 +134,17 @@ static void test_transactions(sqlite3 *db)
     CHECK(exec(db, "INSERT INTO schema_migrations VALUES ('4')") == SQLITE_OK);
     CHECK(exec(db, "COMMIT") == SQLITE_OK);
     CHECK(one_int(db, "SELECT count(*) FROM schema_migrations") == 2);
+
+    /* a cached SELECT * survives a column added under it (Plex's migrations do this) */
+    CHECK(exec(db, "CREATE TABLE stale_t (a integer); INSERT INTO stale_t VALUES (1)") == SQLITE_OK);
+    for (int round = 0; round < 2; round++) {
+        if (round) CHECK(exec(db, "ALTER TABLE stale_t ADD COLUMN b varchar(255)") == SQLITE_OK);
+        sqlite3_stmt *st = NULL;
+        CHECK(sqlite3_prepare_v2(db, "SELECT * FROM stale_t", -1, &st, NULL) == SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_count(st) == 1 + round);
+        sqlite3_finalize(st);
+    }
 }
 
 static void test_errors(sqlite3 *db)

@@ -98,6 +98,7 @@ int pgx_schema_refresh(pgx_conn *c);
 int pgx_txn_begin(pgx_conn *c, int mode);
 int pgx_txn_commit(pgx_conn *c);
 int pgx_txn_rollback(pgx_conn *c);
+void pgx_pc_forget(pgx_conn *c, int deallocate);
 const char *pgx_prepared_name(pgx_conn *c, const char *pg_sql, int nparams, const Oid *types, int *rc);
 
 /* integrity.c */

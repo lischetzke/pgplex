@@ -185,14 +185,7 @@ static int connect_pg(pgx_conn *c)
     pgx_metric_gauge_conns(1);
     PGLOG(PGL_INFO, "pg", "connected %s schema=%s server=%d in %llu ms", c->dbtag, c->schema, PQserverVersion(c->pg),
           (unsigned long long)((pgplex_now_us() - t0) / 1000));
-    /* prepared statements died with the old session */
-    for (int i = 0; i < 256; i++) {
-        pcache_ent *e = c->pc_buckets[i];
-        while (e) { pcache_ent *nx = e->next; free(e->key); free(e); e = nx; }
-        c->pc_buckets[i] = NULL;
-    }
-    c->lru_head = c->lru_tail = NULL;
-    c->pc_count = 0;
+    pgx_pc_forget(c, 0);   /* prepared statements died with the old session */
     return SQLITE_OK;
 }
 
@@ -815,6 +808,19 @@ static void pc_evict(pgx_conn *c)
     free(e->key);
     free(e);
     c->pc_count--;
+}
+
+/* Drops every cached prepared statement (and the server's copies when `deallocate`) */
+void pgx_pc_forget(pgx_conn *c, int deallocate)
+{
+    for (int i = 0; i < 256; i++) {
+        pcache_ent *e = c->pc_buckets[i];
+        while (e) { pcache_ent *nx = e->next; free(e->key); free(e); e = nx; }
+        c->pc_buckets[i] = NULL;
+    }
+    c->lru_head = c->lru_tail = NULL;
+    c->pc_count = 0;
+    if (deallocate && c->pg) pgx_exec_simple(c, "DEALLOCATE ALL", "deallocate");
 }
 
 /* Name of a server-side prepared statement for pg_sql with the given parameter types,
