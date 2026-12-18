@@ -38,6 +38,9 @@ CFLAGS_OWN := $(CFLAGS_COMMON) -std=c11 -Wall -Wextra -Wno-unused-parameter -Wer
 WRAPPED := $(shell sed -e 's/\#.*//' -e '/^[[:space:]]*$$/d' src/shim/wrapped.list)
 OWN_SRC := $(wildcard src/common/*.c src/shim/*.c src/pg/*.c src/translate/*.c src/telemetry/*.c)
 OWN_OBJ := $(patsubst src/%.c,$(B)/obj/%.o,$(OWN_SRC))
+# SQL files shipped inside the library (sql/foo.sql -> const char pgplex_sql_foo[])
+SQL_SRC := $(wildcard sql/*.sql)
+SQL_OBJ := $(patsubst sql/%.sql,$(B)/obj/sql/%.o,$(SQL_SRC))
 
 LIBS := $(PG_DIR)/lib/libpq.a $(PG_DIR)/lib/libpgcommon_shlib.a $(PG_DIR)/lib/libpgport_shlib.a \
   $(MBEDTLS_DIR)/lib/libmbedtls.a $(MBEDTLS_DIR)/lib/libmbedx509.a $(MBEDTLS_DIR)/lib/libmbedcrypto.a \
@@ -60,15 +63,39 @@ $(B)/obj/%.o: src/%.c $(G)/real_rename.h $(wildcard src/*/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_OWN) -c $< -o $@
 
-$(B)/out/libsqlite3.so: $(B)/obj/sqlite3.o $(OWN_OBJ) src/shim/exports.map
+$(B)/obj/sql/%.o: sql/%.sql tools/embed.sh
+	@mkdir -p $(dir $@)
+	sh tools/embed.sh pgplex_sql_$(subst -,_,$*) $< > $(B)/obj/sql/$*.c
+	$(CC) $(CFLAGS_COMMON) -c $(B)/obj/sql/$*.c -o $@
+
+$(B)/out/libsqlite3.so: $(B)/obj/sqlite3.o $(OWN_OBJ) $(SQL_OBJ) src/shim/exports.map
 	@mkdir -p $(dir $@)
 	$(CC) -shared -o $@ -Wl,-soname,libsqlite3.so -Wl,--version-script=src/shim/exports.map \
 	  -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib' -Wl,-z,now -Wl,--build-id \
-	  $(B)/obj/sqlite3.o $(OWN_OBJ) $(LIBS)
+	  $(B)/obj/sqlite3.o $(OWN_OBJ) $(SQL_OBJ) $(LIBS)
 
 # ABI gate: same exports as Plex's libsqlite3, every undefined symbol resolvable inside Plex's own lib dir.
 check-abi: $(B)/out/libsqlite3.so
 	sh tools/check_abi.sh $< third_party/plex/$(PLEX_VERSION) $(SDK_DIR)
+
+# ---- tests: static musl executables, run inside tools/dev.sh ----
+# SQLite for tests is built without ICU so the binaries need none of Plex's shared libraries.
+TEST_SRC := $(wildcard tests/unit/*_test.c)
+TEST_BIN := $(patsubst tests/unit/%.c,$(B)/tests/%,$(TEST_SRC))
+TEST_LIBS := $(PG_DIR)/lib/libpq.a $(PG_DIR)/lib/libpgcommon_shlib.a $(PG_DIR)/lib/libpgport_shlib.a \
+  $(MBEDTLS_DIR)/lib/libmbedtls.a $(MBEDTLS_DIR)/lib/libmbedx509.a $(MBEDTLS_DIR)/lib/libmbedcrypto.a -lpthread -lm
+
+$(B)/obj/sqlite3_noicu.o: $(SQLITE_DIR)/sqlite3.c $(G)/real_rename.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_COMMON) $(filter-out -DSQLITE_ENABLE_ICU,$(SQLITE_DEFS)) -include $(G)/real_rename.h -c $< -o $@
+
+$(B)/tests/%: tests/unit/%.c tests/unit/test.h $(OWN_OBJ) $(SQL_OBJ) $(B)/obj/sqlite3_noicu.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_OWN) -Itests/unit -fvisibility=default -static -o $@ $< $(OWN_OBJ) $(SQL_OBJ) $(B)/obj/sqlite3_noicu.o $(TEST_LIBS)
+
+.PHONY: test
+test: $(TEST_BIN)
+	@set -e; for t in $(TEST_BIN); do echo "== $$t"; $$t; done
 
 clean:
 	rm -rf $(B)

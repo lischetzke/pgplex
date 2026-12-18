@@ -58,7 +58,8 @@ RUN curl -fsSL -o mbedtls.tar.bz2 "https://github.com/Mbed-TLS/mbedtls/releases/
  && make -s -C mbedtls/library CFLAGS="-O2 -fPIC" libmbedtls.a libmbedx509.a libmbedcrypto.a \
  && mkdir -p /deps/mbedtls/lib && cp mbedtls/library/*.a /deps/mbedtls/lib/ && cp -r mbedtls/include /deps/mbedtls/
 
-FROM deps AS build
+# sdk: everything needed to build and test; also the dev image (tools/dev.sh).
+FROM deps AS sdk
 # Plex's own libs: link against ICU, check our undefined symbols against Plex's musl.
 COPY --from=plex /usr/lib/plexmediaserver/lib/libicuucplex.so.69 /usr/lib/plexmediaserver/lib/libicui18nplex.so.69 \
      /usr/lib/plexmediaserver/lib/libicudataplex.so.69 /usr/lib/plexmediaserver/lib/libc.so /sdk/
@@ -66,10 +67,13 @@ COPY --from=plex ["/usr/lib/plexmediaserver/lib/libsqlite3.so", "/sdk/plex-libsq
 RUN cd /sdk && ln -s libicuucplex.so.69 libicuucplex.so && ln -s libicui18nplex.so.69 libicui18nplex.so \
  && ln -s libicudataplex.so.69 libicudataplex.so
 WORKDIR /work
+
+FROM sdk AS build
 COPY Makefile ./
 COPY src ./src
 COPY tools ./tools
 COPY third_party/plex ./third_party/plex
+COPY sql ./sql
 ARG PLEX_VERSION
 ARG PGPLEX_VERSION=dev
 RUN make -j"$(nproc)" PLEX_VERSION=${PLEX_VERSION} PGPLEX_VERSION=${PGPLEX_VERSION} all check-abi
