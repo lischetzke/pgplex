@@ -35,6 +35,7 @@ struct pgx_conn {
     /* results */
     int err;                   /* extended SQLite code of the last failed call, 0 if none */
     char *errmsg;
+    char sqlstate[6];          /* SQLSTATE of the last PostgreSQL error, "sqlite" for local ones */
     int64_t changes, total_changes, last_rowid;
 
     int busy_ms;

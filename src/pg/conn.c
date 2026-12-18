@@ -1,6 +1,7 @@
 /* Routed handles: PG connection, bootstrap, transactions, errors.
  * SPDX-License-Identifier: LGPL-3.0-only */
 #include "pg/internal.h"
+#include "telemetry/metrics.h"
 #include "common/config.h"
 #include "common/jbuf.h"
 #include "common/log.h"
@@ -56,7 +57,7 @@ void pgx_set_error(pgx_conn *c, int code, const char *fmt, ...)
     c->err = code;
 }
 
-void pgx_conn_clear_error(pgx_conn *c) { c->err = 0; }
+void pgx_conn_clear_error(pgx_conn *c) { c->err = 0; c->sqlstate[0] = 0; }
 int pgx_conn_has_error(pgx_conn *c) { return c->err != 0; }
 int pgx_conn_errcode(pgx_conn *c) { return c->err; }
 const char *pgx_conn_errmsg(pgx_conn *c) { return c->errmsg ? c->errmsg : "not an error"; }
@@ -91,6 +92,7 @@ int pgx_error_from_pg(pgx_conn *c, PGresult *r, const char *what)
     const char *col = r ? PQresultErrorField(r, PG_DIAG_COLUMN_NAME) : NULL;
     if (!msg) msg = c->pg ? PQerrorMessage(c->pg) : "no connection";
     int code = map_sqlstate(st, cons, msg);
+    snprintf(c->sqlstate, sizeof c->sqlstate, "%s", st ? st : "sqlite");
     if (code == SQLITE_CONSTRAINT_UNIQUE || code == SQLITE_CONSTRAINT_PRIMARYKEY)
         pgx_set_error(c, code, "UNIQUE constraint failed: %s (%s)", tab ? tab : "?", cons ? cons : "?");
     else if (code == SQLITE_CONSTRAINT_NOTNULL)
@@ -158,6 +160,7 @@ static int connect_pg(pgx_conn *c)
         PGLOG(PGL_ERROR, "pg", "%s", c->errmsg);
         if (c->pg) PQfinish(c->pg);
         c->pg = NULL;
+        pgx_metric_conn(c->dbtag, "connect_fail");
         return SQLITE_CANTOPEN;
     }
     jbuf b;
@@ -178,6 +181,8 @@ static int connect_pg(pgx_conn *c)
         c->pg = NULL;
         return SQLITE_CANTOPEN;
     }
+    pgx_metric_conn(c->dbtag, "connect");
+    pgx_metric_gauge_conns(1);
     PGLOG(PGL_INFO, "pg", "connected %s schema=%s server=%d in %llu ms", c->dbtag, c->schema, PQserverVersion(c->pg),
           (unsigned long long)((pgplex_now_us() - t0) / 1000));
     /* prepared statements died with the old session */
@@ -201,6 +206,8 @@ int pgx_ensure_pg(pgx_conn *c)
     }
     if (c->pg) {
         PGLOG(PGL_WARN, "pg", "connection of %s lost, reconnecting", c->dbtag);
+        pgx_metric_conn(c->dbtag, "reconnect");
+        pgx_metric_gauge_conns(-1);
         PQfinish(c->pg);
         c->pg = NULL;
     }
@@ -424,7 +431,12 @@ static void conn_free(void *p)
 {
     pgx_conn *c = p;
     if (!c) return;
-    if (c->pg) PQfinish(c->pg);
+    if (c->pg) {
+        PQfinish(c->pg);
+        pgx_metric_conn(c->dbtag, "close");
+        pgx_metric_gauge_conns(-1);
+        if (c->in_txn) pgx_metric_gauge_txns(-1);
+    }
     if (c->schema_version_stmt) pgplex_real_sqlite3_finalize(c->schema_version_stmt);
     if (c->schema_model) pgx_schema_free(c->schema_model);
     for (int i = 0; i < 256; i++) {
@@ -447,6 +459,7 @@ int pgx_conn_attach(sqlite3 *shadow, int which, char **err)
     pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&c->mu, &ma);
     pthread_mutexattr_destroy(&ma);
+    pgx_metrics_start();
     c->shadow = shadow;
     c->which = which;
     c->dbtag = which == PGX_DB_BLOBS ? "blobs" : "library";
@@ -530,23 +543,33 @@ int pgx_take_writer_lock(pgx_conn *c)
             if (got) break;
             if (!c->busy_cb(c->busy_arg, n)) {
                 pgx_set_error(c, SQLITE_BUSY, "database is locked");
+                pgx_metric_lock_wait(c->dbtag, pgplex_now_us() - t0, 1);
                 return SQLITE_BUSY;
             }
         }
     } else {
-        snprintf(q, sizeof q, "SET LOCAL lock_timeout = %d; SELECT pg_advisory_xact_lock(%lld)",
+        /* in a savepoint: a lock timeout must not abort the transaction (SQLITE_BUSY leaves a
+         * SQLite transaction usable) */
+        snprintf(q, sizeof q, "SAVEPOINT pgplex_l; SET LOCAL lock_timeout = %d; SELECT pg_advisory_xact_lock(%lld)",
                  c->busy_ms > 0 ? c->busy_ms : 1, (long long)c->lock_key);
         PGresult *r = PQexec(c->pg, q);
         if (PQresultStatus(r) != PGRES_TUPLES_OK) {
             rc = pgx_error_from_pg(c, r, "writer lock");
             PQclear(r);
+            int keep = c->err;
+            char *msg = c->errmsg ? strdup(c->errmsg) : NULL;
+            pgx_exec_simple(c, "ROLLBACK TO SAVEPOINT pgplex_l; RELEASE SAVEPOINT pgplex_l", "lock savepoint");
+            c->err = keep;
+            if (msg) { free(c->errmsg); c->errmsg = msg; }
             if (rc == SQLITE_BUSY) pgx_set_error(c, SQLITE_BUSY, "database is locked");
+            pgx_metric_lock_wait(c->dbtag, pgplex_now_us() - t0, rc == SQLITE_BUSY);
             return rc;
         }
         PQclear(r);
-        pgx_exec_simple(c, "SET LOCAL lock_timeout = 0", "lock_timeout");
+        pgx_exec_simple(c, "RELEASE SAVEPOINT pgplex_l; SET LOCAL lock_timeout = 0", "lock_timeout");
     }
     uint64_t waited = pgplex_now_us() - t0;
+    pgx_metric_lock_wait(c->dbtag, waited, 0);
     if (waited > 1000000 && pgplex_log_on(PGL_INFO))
         pgplex_logf(PGL_INFO, "pg", "%s waited %llu ms for the writer lock", c->dbtag, (unsigned long long)(waited / 1000));
     c->have_lock = 1;
@@ -564,6 +587,7 @@ int pgx_txn_begin(pgx_conn *c, int mode)
     rc = pgx_exec_simple(c, "BEGIN", "begin");
     if (rc) return rc;
     c->in_txn = 1;
+    pgx_metric_gauge_txns(1);
     c->have_lock = 0;
     c->txn_failed = 0;
     if (mode > 0) {
@@ -571,6 +595,7 @@ int pgx_txn_begin(pgx_conn *c, int mode)
         if (rc) {
             pgx_exec_simple(c, "ROLLBACK", "rollback after lock failure");
             c->in_txn = 0;
+            pgx_metric_gauge_txns(-1);
             c->have_lock = 0;
             pgx_set_error(c, rc, "%s", rc == SQLITE_BUSY ? "database is locked" : c->errmsg);
             return rc;
@@ -596,6 +621,7 @@ int pgx_txn_commit(pgx_conn *c)
     }
     c->in_txn = c->have_lock = c->txn_failed = 0;
     c->savepoint_depth = 0;
+    pgx_metric_gauge_txns(-1);
     return rc;
 }
 
@@ -608,6 +634,7 @@ int pgx_txn_rollback(pgx_conn *c)
     int rc = pgx_exec_simple(c, "ROLLBACK", "rollback");
     c->in_txn = c->have_lock = c->txn_failed = 0;
     c->savepoint_depth = 0;
+    pgx_metric_gauge_txns(-1);
     return rc;
 }
 

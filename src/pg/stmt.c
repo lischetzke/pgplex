@@ -1,6 +1,7 @@
 /* Routed statements: translation, execution on PostgreSQL, results as SQLite values.
  * SPDX-License-Identifier: LGPL-3.0-only */
 #include "pg/internal.h"
+#include "telemetry/metrics.h"
 #include "common/config.h"
 #include "common/jbuf.h"
 #include "common/log.h"
@@ -123,6 +124,7 @@ int pgx_prepare(pgx_conn *c, sqlite3_stmt *ss, const char *sql, int nbytes)
     uint64_t t0 = pgplex_now_us();
     int rc = pgx_translate(c->schema_model, sql, nbytes, &opts, &tr, &tail, &err);
     uint64_t us = pgplex_now_us() - t0;
+    pgx_metric_translate(c->dbtag, rc == 0, us);
     if (rc != 0) {
         pgx_set_error(c, SQLITE_ERROR, "pgplex: cannot translate statement: %s", err ? err : "unknown error");
         if (pgplex_log_on(PGL_ERROR)) {
@@ -274,7 +276,7 @@ static PGresult *run_once(pgx_stmt *s, int typed, int *rc, const char **sqlstate
             vals[k] = numbuf[k];
             break;
         case SQLITE_TEXT: vals[k] = b->p; break;
-        case SQLITE_BLOB: vals[k] = b->p; lens[k] = (int)b->n; fmts[k] = 1; break;
+        case SQLITE_BLOB: vals[k] = b->p; lens[k] = (int)b->n; fmts[k] = 1; pgx_metric_blob_bytes(c->dbtag, b->n, 0); break;
         default: vals[k] = NULL;
         }
     }
@@ -305,6 +307,7 @@ static PGresult *run_protected(pgx_stmt *s, int *rc)
          * retry with types taken from the bound values. */
         if (sp) pgx_exec_simple(c, "ROLLBACK TO SAVEPOINT pgplex_s", "rollback to savepoint");
         PGLOG(PGL_DEBUG, "pg", "retrying with typed parameters (SQLSTATE %s)", state ? state : "?");
+        pgx_metric_retyped(c->dbtag);
         r = run_once(s, 1, rc, &state);
     }
     if (sp) {
@@ -321,9 +324,28 @@ static PGresult *run_protected(pgx_stmt *s, int *rc)
     return r;
 }
 
+static const char *verb_of(pgx_kind k)
+{
+    switch (k) {
+    case PGX_K_SELECT: return "select";
+    case PGX_K_INSERT: return "insert";
+    case PGX_K_UPDATE: return "update";
+    case PGX_K_DELETE: return "delete";
+    case PGX_K_DDL: return "ddl";
+    case PGX_K_BEGIN: case PGX_K_COMMIT: case PGX_K_ROLLBACK: case PGX_K_SAVEPOINT: case PGX_K_RELEASE:
+    case PGX_K_ROLLBACK_TO: return "txn";
+    case PGX_K_PRAGMA: return "pragma";
+    default: return "other";
+    }
+}
+
 static void log_stmt(pgx_stmt *s, int rc, uint64_t us, int64_t rows)
 {
-    int lvl = (rc == SQLITE_ROW || rc == SQLITE_DONE) ? PGL_TRACE : (rc == SQLITE_BUSY ? PGL_DEBUG : PGL_ERROR);
+    static const char *routes[] = {"pg", "local", "both", "mixed"};
+    int ok = rc == SQLITE_ROW || rc == SQLITE_DONE;
+    pgx_metric_stmt(s->c->dbtag, verb_of(s->tr.kind), routes[s->tr.route & 3], us, rows,
+                    ok ? NULL : rc == SQLITE_BUSY ? "55P03" : s->c->sqlstate[0] ? s->c->sqlstate : "sqlite");
+    int lvl = ok ? PGL_TRACE : (rc == SQLITE_BUSY ? PGL_DEBUG : PGL_ERROR);
     if (!pgplex_log_on(lvl)) return;
     jbuf b;
     jb_init(&b);
@@ -720,6 +742,7 @@ static int ensure_blob(pgx_stmt *s, int col, const char *v)
     PQfreemem(raw);
     if (!s->blob[col]) return 0;
     s->blob_len[col] = (int)n;
+    pgx_metric_blob_bytes(s->c->dbtag, 0, (int64_t)n);
     return 1;
 }
 
