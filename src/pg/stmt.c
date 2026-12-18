@@ -89,7 +89,7 @@ pgx_stmt *pgx_stmt_of(sqlite3_stmt *ss)
 static void clear_row_cache(pgx_stmt *s)
 {
     for (int i = 0; i < s->ncols; i++) {
-        if (s->blob && s->blob[i]) { PQfreemem(s->blob[i]); s->blob[i] = NULL; }
+        if (s->blob && s->blob[i]) { free(s->blob[i]); s->blob[i] = NULL; }
         if (s->val && s->val[i]) { sqlite3_value_free(s->val[i]); s->val[i] = NULL; }
     }
 }
@@ -712,7 +712,12 @@ static int ensure_blob(pgx_stmt *s, int col, const char *v)
 {
     if (s->blob[col]) return 1;
     size_t n = 0;
-    s->blob[col] = PQunescapeBytea((const unsigned char *)v, &n);
+    unsigned char *raw = PQunescapeBytea((const unsigned char *)v, &n);
+    if (!raw) return 0;
+    /* PQunescapeBytea does not terminate; SQLite's text view of a blob must be NUL-terminated */
+    s->blob[col] = malloc(n + 1);
+    if (s->blob[col]) { memcpy(s->blob[col], raw, n); s->blob[col][n] = 0; }
+    PQfreemem(raw);
     if (!s->blob[col]) return 0;
     s->blob_len[col] = (int)n;
     return 1;

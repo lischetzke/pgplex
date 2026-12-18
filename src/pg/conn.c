@@ -106,8 +106,12 @@ int pgx_error_from_pg(pgx_conn *c, PGresult *r, const char *what)
         jb_kv_str(&b, "what", what);
         jb_kv_str(&b, "sqlstate", st ? st : "");
         jb_kv_str(&b, "pg_message", msg);
-        const char *detail = r ? PQresultErrorField(r, PG_DIAG_MESSAGE_DETAIL) : NULL;
+        /* DETAIL carries row values ("Key (x)=(...) already exists"): only with PGPLEX_LOG_BINDS */
+        const char *detail = r && pgplex_cfg()->log_binds ? PQresultErrorField(r, PG_DIAG_MESSAGE_DETAIL) : NULL;
         if (detail) jb_kv_str(&b, "pg_detail", detail);
+        if (cons) jb_kv_str(&b, "constraint", cons);
+        if (tab) jb_kv_str(&b, "table", tab);
+        if (col) jb_kv_str(&b, "column", col);
         jb_kv_int(&b, "sqlite_code", code);
         pgplex_log_event(code == SQLITE_BUSY ? PGL_DEBUG : PGL_ERROR, "pg", "pg_error", NULL, b.p);
         jb_free(&b);
