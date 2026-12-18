@@ -1,0 +1,13 @@
+# secrets and local diagnostics - never commit
+.env
+*.env.local
+*.zip
+*.log
+plex_redirect_pg.log
+
+# build and test output
+/build/
+/dist/
+/test/data/
+/test/.cache/
+/third_party/.cache/
