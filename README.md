@@ -114,7 +114,10 @@ Metrics are sent to InfluxDB with the line protocol, once per interval:
 ## Migration
 
 All scripts run `pgplex-migrate` inside the pinned Plex image. They need Plex's loader, its ICU
-and the "Plex SQLite" shell. **Stop Plex first.**
+and the "Plex SQLite" shell. **Stop Plex first.** A script refuses to run while any other client
+is connected to the database, because a running pgplex or plex-postgresql leaves no other trace.
+Files written along the way are readable by root only. The results get the owner and mode of the
+files they replace.
 
 | Script | What it does |
 |---|---|
@@ -135,6 +138,26 @@ Options after `--` go to `pgplex-migrate`:
 - `--verbose`
 
 `pgplex-migrate check` runs the integrity checks without changing anything.
+
+### Going back to plex-postgresql
+
+plex-postgresql pairs each of its files with a marker (`*.plex-pg-shadow`). `migrate-plexpg-to-pgplex.sh`
+moves each marker along with the file it belongs to, as `*.plexpg-<time>.plex-pg-shadow`.
+
+- If you only switch the image back, plex-postgresql stops before it touches PostgreSQL. Its log
+  says `SQLite source is the shadow destination`. The container keeps running, but Plex does not
+  start, and nothing has changed.
+- To go back and keep what changed under pgplex, use `migrate-pgplex-to-plexpg.sh`.
+- To go back and throw away what changed under pgplex:
+  1. Stop Plex.
+  2. Rename the schemas: `plex` to `plex_pgplex_<time>`, `plex_blobs` to `plex_blobs_pgplex_<time>`, then
+     `plex_plexpg` to `plex`.
+  3. Rename both `*.plexpg-<time>` files and their markers back to their original names.
+  4. Switch the image back.
+- plex-postgresql created the `pg_trgm` extension in its own schema, and the rename moves it to
+  `plex_plexpg`. Do not run `DROP SCHEMA plex_plexpg CASCADE`: that drops the extension, together with
+  every index that uses it. First move it with `ALTER EXTENSION pg_trgm SET SCHEMA ...`: to `plex`
+  if you are back on plex-postgresql, otherwise to `public`.
 
 ## Building
 

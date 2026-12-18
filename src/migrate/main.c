@@ -109,9 +109,16 @@ static void swap_in(const char *original, const char *replacement, const char *s
         chmod(replacement, st.st_mode & 07777);
     }
     snprintf(keep, sizeof keep, "%s.%s-%s", original, suffix, ts);
-    if (rename(original, keep)) mig_die("rename %s: %s", original, strerror(errno));
+    /* plex-postgresql's marker certifies the old file only: it moves first, so that even an
+     * interrupted swap never leaves it beside the new file (a marker without its file is harmless) */
+    char mk_from[1100], mk_to[1120];
+    snprintf(mk_from, sizeof mk_from, "%s.plex-pg-shadow", original);
+    snprintf(mk_to, sizeof mk_to, "%s.plex-pg-shadow", keep);
+    if (exists(mk_from) && rename(mk_from, mk_to)) mig_die("rename %s: %s", mk_from, strerror(errno));
+    if (rename(original, keep)) { rename(mk_to, mk_from); mig_die("rename %s: %s", original, strerror(errno)); }
     if (rename(replacement, original)) {
         rename(keep, original);
+        rename(mk_to, mk_from);
         mig_die("rename %s: %s", replacement, strerror(errno));
     }
     /* the old file's WAL companions go with it (quiesce left the -wal empty), so the new file
@@ -156,6 +163,21 @@ static void prepare_target_schema(PGconn *pg, const char *schema)
     }
 }
 
+/* A pgplex shadow and plex-postgresql's files have no WAL, so quiesce cannot see a running Plex:
+ * any other client of this database (pgplex, plex-postgresql's pool) means Plex is up */
+static void refuse_other_clients(PGconn *pg)
+{
+    PGresult *r = PQexec(pg, "SELECT count(*), string_agg(DISTINCT coalesce(nullif(application_name, ''), '(no name)'), ', ') "
+                             "FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                             /* other roles' sessions show backend_type NULL without pg_read_all_stats */
+                             "AND (backend_type = 'client backend' OR (backend_type IS NULL AND usesysid IS NOT NULL)) "
+                             "AND coalesce(application_name, '') <> 'pg_isready'");
+    if (PQresultStatus(r) != PGRES_TUPLES_OK) mig_die("pg_stat_activity: %s", PQerrorMessage(pg));
+    long n = atol(PQgetvalue(r, 0, 0));
+    if (n) mig_die("%ld other connection(s) to this database (%s): stop Plex first", n, PQgetvalue(r, 0, 1));
+    PQclear(r);
+}
+
 /* ---- sqlite-to-pgplex ---- */
 
 static void sqlite_to_pgplex_one(PGconn *pg, target *t)
@@ -164,8 +186,10 @@ static void sqlite_to_pgplex_one(PGconn *pg, target *t)
     if (!exists(t->path)) mig_die("%s not found", t->path);
     quiesce(t->path);
     sqlite3 *db = mig_sqlite_open(t->path, 1);
-    if (mig_sqlite_check(db, 0)) mig_die("%s fails integrity_check: repair it first (e.g. with DBRepair)", t->path);
     pgx_schema *s = mig_sqlite_schema(db);
+    if (pgx_schema_table(s, "plex_pg_shadow_marker"))
+        mig_die("%s is a plex-postgresql shadow, not the library: use plexpg-to-pgplex", t->path);
+    if (mig_sqlite_check(db, 0)) mig_die("%s fails integrity_check: repair it first (e.g. with DBRepair)", t->path);
     prepare_target_schema(pg, t->schema);
 
     mig_pg_exec(pg, "BEGIN");
@@ -235,6 +259,77 @@ static char *pg_migrations(PGconn *pg, const char *schema)
     return jb_take(&q);
 }
 
+/* is LINE one of the newline-terminated lines of LIST */
+static int has_line(const char *list, const char *line, size_t n)
+{
+    for (const char *p = list; *p;) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len == n && !memcmp(p, line, n)) return 1;
+        p += len + (e != NULL);
+    }
+    return 0;
+}
+
+/* Plex's migration versions come in three forms: YYYYMMDDhhmmss, YYYYMMDDhhmm and a 12-digit
+ * series 5000000000nn, each with optional sub-steps (".011"). The two date forms order together,
+ * the series only within itself. Anything else is a form this code does not know (class -1). */
+typedef struct { int series; long long base; double frac; } mig_key;
+static mig_key mig_key_of(const char *v, size_t n)
+{
+    mig_key m = {-1, 0, 0};
+    size_t k = 0;
+    while (k < n && v[k] >= '0' && v[k] <= '9') k++;
+    size_t f = k;
+    if (f < n && v[f] == '.')
+        for (f++; f < n && v[f] >= '0' && v[f] <= '9'; f++) {}
+    if (f != n || (k < n && f == k + 1)) return m;               /* stray characters, or a bare "." */
+    int date = (k == 12 || k == 14) && v[0] == '2' && v[1] == '0';
+    if (!date && !(k == 12 && v[0] == '5')) return m;
+    m.series = !date;
+    m.base = strtoll(v, NULL, 10) * (k == 12 && date ? 100 : 1);   /* YYYYMMDDhhmm -> ..mm00 */
+    m.frac = k < n ? strtod(v + k, NULL) : 0;
+    return m;
+}
+static int mig_key_gt(mig_key a, mig_key b) { return a.base > b.base || (a.base == b.base && a.frac > b.frac); }
+
+/* Plex runs on a database that holds every migration of its own version. A long-lived library
+ * also holds migrations that newer Plex versions no longer create (no-ops today); a migration
+ * past this Plex's newest one of the same form means the database comes from a newer Plex. */
+static void check_migrations(const char *want, const char *have)
+{
+    mig_key newest[2] = {{0, -1, 0}, {1, -1, 0}};
+    for (const char *p = want; *p; p = strchr(p, '\n') + 1) {
+        mig_key k = mig_key_of(p, (size_t)(strchr(p, '\n') - p));
+        if (k.series >= 0 && mig_key_gt(k, newest[k.series])) newest[k.series] = k;
+    }
+    jbuf missing, newer;
+    jb_init(&missing);
+    jb_init(&newer);
+    int nmissing = 0, nnewer = 0, nlegacy = 0;
+    for (const char *p = want; *p; p = strchr(p, '\n') + 1) {
+        size_t n = (size_t)(strchr(p, '\n') - p);
+        if (!has_line(have, p, n) && nmissing++ < 5) jb_printf(&missing, "%s%.*s", nmissing > 1 ? " " : "", (int)n, p);
+    }
+    for (const char *p = have; *p; p = strchr(p, '\n') + 1) {
+        size_t n = (size_t)(strchr(p, '\n') - p);
+        if (has_line(want, p, n)) continue;
+        mig_key k = mig_key_of(p, n);
+        if (k.series < 0 || mig_key_gt(k, newest[k.series])) { if (nnewer++ < 5) jb_printf(&newer, "%s%.*s", nnewer > 1 ? " " : "", (int)n, p); }
+        else nlegacy++;
+    }
+    if (nmissing)
+        mig_die("plex-postgresql's database lacks %d migration(s) of this image's Plex %s (%s%s): run this Plex "
+                "version with plex-postgresql first, or use the matching pgplex release", nmissing, PGPLEX_PLEX_VERSION,
+                missing.p, nmissing > 5 ? " ..." : "");
+    if (nnewer)
+        mig_die("plex-postgresql's database comes from a Plex newer than this image's %s (%d newer or unknown "
+                "migration(s): %s%s): use the matching pgplex release", PGPLEX_PLEX_VERSION, nnewer, newer.p, nnewer > 5 ? " ..." : "");
+    if (nlegacy) mig_log("  %d older migration(s) only in the source: Plex no longer creates them, they are kept", nlegacy);
+    jb_free(&missing);
+    jb_free(&newer);
+}
+
 /* plex-postgresql keeps both databases in one schema: the library's tables plus the rows of
  * blobs.db's `blobs` table. Checks it and moves it aside when its name is one pgplex uses.
  * Returns the schema to read from. */
@@ -248,10 +343,7 @@ static const char *plexpg_source(PGconn *pg, const char *tpl)
     sqlite3 *sdb = mig_sqlite_open(tpl, 1);
     char *want = mig_sqlite_migrations(sdb), *have = pg_migrations(pg, src);
     pgplex_real_sqlite3_close(sdb);
-    if (strcmp(want, have))
-        mig_die("plex-postgresql's database is at a different Plex schema version than this image's Plex %s: "
-                "run this image's Plex version with plex-postgresql first, or use the matching pgplex release",
-                PGPLEX_PLEX_VERSION);
+    check_migrations(want, have);
     free(want);
     free(have);
     if (strcmp(src, cfg->pg_schema) && strcmp(src, cfg->pg_blobs_schema)) return src;
@@ -341,6 +433,7 @@ static void pgplex_to_sqlite_one(PGconn *pg, target *t)
      * drop them, load the rows, then let Plex's own SQLite recreate them and rebuild the FTS index */
     jbuf after;
     jb_init(&after);
+    jb_puts(&after, "PRAGMA cache_size=-262144;\n");
     sqlite3_stmt *st = NULL;
     pgplex_real_sqlite3_prepare_v2(db,
         "SELECT type, name, sql FROM sqlite_master WHERE type = 'trigger' OR (type = 'index' AND sql IS NOT NULL AND "
@@ -358,6 +451,9 @@ static void pgplex_to_sqlite_one(PGconn *pg, target *t)
     }
     pgplex_real_sqlite3_finalize(st);
     mig_sqlite_exec(db, "PRAGMA journal_mode=DELETE");
+    /* a scratch file, swapped in only after verify and integrity_check: without a journal, pages spilled from a full cache need
+     * no journal fsync each time (that took 76 minutes for 2.3M rows on a bind mount); COMMIT still syncs */
+    mig_sqlite_exec(db, "PRAGMA journal_mode=OFF; PRAGMA cache_size=-262144");
     mig_sqlite_exec(db, "BEGIN");
     if (drops.len) mig_sqlite_exec(db, drops.p);
     int64_t total = 0;
@@ -384,7 +480,6 @@ static void pgplex_to_sqlite_one(PGconn *pg, target *t)
     mig_log("  verified: every table matches");
     pgplex_real_sqlite3_close(db);
 
-    jb_puts(&after, "PRAGMA integrity_check;\n");
     mig_plex_sqlite(out, after.p);
     jb_free(&after);
     jb_free(&drops);
@@ -450,6 +545,7 @@ static int check_one(PGconn *pg, target *t)
 
 int main(int argc, char **argv)
 {
+    umask(077);   /* intermediate files hold the whole library; swap_in gives the result the original's mode */
     if (argc < 2) usage();
     const char *cmd = argv[1];
     for (int i = 2; i < argc; i++) {
@@ -477,7 +573,13 @@ int main(int argc, char **argv)
         return bad ? 1 : 0;
     }
     PGconn *pg = mig_pg_connect(opt_pg);
+    if (strcmp(cmd, "verify")) refuse_other_clients(pg);
     if (!strcmp(cmd, "sqlite-to-pgplex")) {
+        for (int i = 0; i < n; i++) {
+            char marker[1100];
+            snprintf(marker, sizeof marker, "%s.plex-pg-shadow", t[i].path);
+            if (exists(marker)) mig_die("%s is a plex-postgresql shadow, not the library: use plexpg-to-pgplex", t[i].path);
+        }
         mig_pg_install_runtime(pg);
         for (int i = 0; i < n; i++) sqlite_to_pgplex_one(pg, &t[i]);
     } else if (!strcmp(cmd, "plexpg-to-pgplex")) {

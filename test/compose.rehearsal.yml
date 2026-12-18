@@ -1,5 +1,5 @@
 # Rehearsal of the plex-postgresql -> pgplex migration on a copy of production data.
-# Driven by test/rehearse-plexpg.sh. Never runs Plex Media Server on that data.
+# Driven by test/rehearse.sh. Never runs Plex Media Server on that data.
 # The only network is internal: no container here can reach the internet (or plex.tv).
 name: pgplex-rehearsal
 networks:
@@ -13,6 +13,10 @@ services:
       - POSTGRES_PASSWORD=plex-rehearsal
       - POSTGRES_DB=plex
     networks: [isolated]
+    # throwaway copy, rebuilt on every run: durability settings off for the bulk load
+    command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_wal_size=16GB
+      -c shared_buffers=1GB -c maintenance_work_mem=1GB -c work_mem=64MB
+    shm_size: 2gb
     volumes:
       - pgdata:/var/lib/postgresql
     healthcheck:

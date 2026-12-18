@@ -29,6 +29,9 @@ check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; 
 token() { sed -n 's/.*PlexOnlineToken="\([^"]*\)".*/\1/p' "$CFG/Library/Application Support/Plex Media Server/Preferences.xml"; }
 api() { curl -fsS -H "X-Plex-Token: $TOKEN" -H 'Accept: application/json' "$@"; }
 jq_() { python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+# "mode uid:gid name" of the library files, as a container sees them
+dbstat() { . ../third_party/versions.env; docker run --rm --network none --entrypoint "" -v "$PWD/$CFG/$DBDIR:/d" "$PLEX_IMAGE@$PLEX_IMAGE_DIGEST" sh -c 'cd /d && stat -c "%a %u:%g %n" com.plexapp.plugins.library*'; }
+dbown() { . ../third_party/versions.env; docker run --rm --network none --entrypoint "" -v "$PWD/$CFG/$DBDIR:/d" "$PLEX_IMAGE@$PLEX_IMAGE_DIGEST" sh -c 'cd /d && chown 911:911 com.plexapp.plugins.library* && chmod 600 com.plexapp.plugins.library*.db'; }
 
 wait_up() {
     for _ in $(seq 1 120); do
@@ -193,6 +196,7 @@ restore_plexpg() { # fixture from fixture-plexpg.sh into a fresh environment
     copy_seed
     rm -f "$CFG/$DBDIR"/com.plexapp.plugins.library*
     cp "$f/Databases"/* "$CFG/$DBDIR/"
+    dbown   # as in production: 0600 databases owned by the container user
     "${DC[@]}" up -d --wait postgres >/dev/null
     psql_ "CREATE SCHEMA plex; CREATE EXTENSION pg_trgm WITH SCHEMA plex" >/dev/null
     "${DC[@]}" exec -T postgres pg_restore -U plex -d plex --no-owner < "$f/plex.pgdump" 2>&1 | grep -v 'already exists' || true
@@ -205,7 +209,28 @@ test_plexpg() {
     log "plex-postgresql -> pgplex"
     restore_plexpg
     local net=pgplex-e2e_default
-    PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-plexpg-to-pgplex.sh" --config "$PWD/$CFG" --network $net
+    # plex-postgresql's files are shadows: the SQLite route must refuse them
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-sqlite-to-pgplex.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
+    check "sqlite-to-pgplex refuses plex-postgresql's shadow" grep -q 'is a plex-postgresql shadow' <<<"$out"
+    # a migration newer than this Plex is refused; an old one Plex no longer creates (as in a long-lived
+    # library) is kept
+    psql_ "INSERT INTO plex.schema_migrations (version, rollback_sql) VALUES ('600000000000', 'select 1')" >/dev/null
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-plexpg-to-pgplex.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
+    check "plexpg-to-pgplex refuses a database from a newer Plex" grep -q 'comes from a Plex newer' <<<"$out"
+    psql_ "UPDATE plex.schema_migrations SET version = 'v2-0001' WHERE version = '600000000000'" >/dev/null
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-plexpg-to-pgplex.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
+    check "plexpg-to-pgplex refuses a migration of unknown form" grep -q 'newer or unknown' <<<"$out"
+    # the three forms, as found in a long-lived production library
+    psql_ "UPDATE plex.schema_migrations SET version = '20210207150000' WHERE version = 'v2-0001';
+           INSERT INTO plex.schema_migrations (version, rollback_sql) VALUES ('202302020000', 'select 1'), ('202505261219', 'select 1')" >/dev/null
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-plexpg-to-pgplex.sh" --config "$PWD/$CFG" --network $net 2>&1)
+    printf '%s\n' "$out"
+    check "plexpg-to-pgplex keeps old migrations Plex no longer creates" grep -q '3 older migration' <<<"$out"
+    st=$(dbstat)
+    check "new databases keep mode 600 and owner 911" test "$(grep -cE '^600 911:911 com\.plexapp\.plugins\.library(\.blobs)?\.db$' <<<"$st")" = 2
+    check "kept plex-postgresql files keep mode 600 and owner 911" test "$(grep -cE '^600 911:911 .*\.db\.plexpg-[0-9TZ]+$' <<<"$st")" = 2
+    check "plex-postgresql's 2 markers moved with the kept files" test "$(grep -c 'plex-pg-shadow$' <<<"$st") $(grep -cE '\.plexpg-[0-9TZ]+\.plex-pg-shadow$' <<<"$st")" = "2 2"
+    check "no intermediate file left" test -z "$(grep -E 'pgplex-(new|export)' <<<"$st")"
     check "plex-postgresql schema kept as plex_plexpg" test "$(psql_ "select count(*) from pg_namespace where nspname = 'plex_plexpg'")" = 1
     SVC=plex
     "${DC[@]}" up -d plex
@@ -215,10 +240,15 @@ test_plexpg() {
     exercise
     integrity
     log_errors
+    # pgplex's shadow has no WAL: a running Plex is seen by its PostgreSQL connections
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-sqlite.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
+    check "migration refuses while Plex is running" grep -q 'stop Plex first' <<<"$out"
     "${DC[@]}" stop plex >/dev/null
 
     log "pgplex -> plex-postgresql"
+    dbown   # the Plex container chowned /config to its PUID
     PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-plexpg.sh" --config "$PWD/$CFG" --network $net
+    check "exported databases keep mode 600 and owner 911" test "$(dbstat | grep -cE '^600 911:911 com\.plexapp\.plugins\.library(\.blobs)?\.db$')" = 2
     # plex-postgresql imports a SQLite library only from a separate source and into an empty schema
     mkdir -p data/e2e/source-db
     mv "$CFG/$DBDIR"/com.plexapp.plugins.library.db "$CFG/$DBDIR"/com.plexapp.plugins.library.blobs.db data/e2e/source-db/

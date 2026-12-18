@@ -8,3 +8,5 @@
 case " $* " in *" -- "*) run_migrate pgplex-to-sqlite "$@" --park ;; *) run_migrate pgplex-to-sqlite "$@" -- --park ;; esac
 echo "Done. Move com.plexapp.plugins.library.db and .blobs.db out of the Databases directory, mount that" >&2
 echo "directory at /source-db and start plex-postgresql: it imports them into its empty schema." >&2
+echo "The mount must be there on that first start. If the files stay here, plex-postgresql refuses" >&2
+echo "('SQLite source is the shadow destination') and Plex does not start." >&2

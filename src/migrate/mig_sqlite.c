@@ -91,10 +91,11 @@ int mig_sqlite_check(sqlite3 *db, int quick)
         const char *path = sqlite3_db_filename(db, "main");
         if (!path || !*path || !strstr(pgplex_real_sqlite3_errmsg(db), "tokenizer"))
             mig_die("integrity check: %s", pgplex_real_sqlite3_errmsg(db));
-        char *q = sqlite3_mprintf("SELECT * FROM pragma_%s WHERE %s <> 'ok';\n"
-                                  "SELECT CASE WHEN (SELECT count(*) FROM pragma_%s WHERE %s <> 'ok') = 0 THEN 'integrity ok' "
+        /* one pass (a full check of a large file takes minutes), kept in a temp table to print and count */
+        char *q = sqlite3_mprintf("CREATE TEMP TABLE r AS SELECT %s AS v FROM pragma_%s WHERE schema = 'main';\n"
+                                  "SELECT v FROM r WHERE v <> 'ok';\n"
+                                  "SELECT CASE WHEN (SELECT count(*) FROM r WHERE v <> 'ok') = 0 THEN 'integrity ok' "
                                   "ELSE abs(-9223372036854775807 - 1) END;\n",   /* overflow error: -bail exits 1 */
-                                  quick ? "quick_check" : "integrity_check", quick ? "quick_check" : "integrity_check",
                                   quick ? "quick_check" : "integrity_check", quick ? "quick_check" : "integrity_check");
         int rc = mig_plex_sqlite_rc(path, q, 1);
         sqlite3_free(q);
@@ -195,6 +196,8 @@ void mig_make_shadow(const char *src, const char *dst, const pgx_schema *s)
     backup_copy(src, dst);
     sqlite3 *db = mig_sqlite_open(dst, 0);
     mig_sqlite_exec(db, "PRAGMA journal_mode=DELETE");
+    /* a scratch copy, checked before use: emptying it needs no journal of every deleted page */
+    mig_sqlite_exec(db, "PRAGMA journal_mode=OFF; PRAGMA cache_size=-262144");
     mig_sqlite_exec(db, "BEGIN");
     /* Triggers would write into FTS tables (needs Plex's tokenizer); indexes with ICU collations
      * must not be touched with a collation that may differ from Plex's. Drop both, empty the
@@ -342,10 +345,13 @@ char *mig_sqlite_migrations(sqlite3 *db)
         mig_die("schema_migrations: %s", pgplex_real_sqlite3_errmsg(db));
     jbuf b;
     jb_init(&b);
-    while (pgplex_real_sqlite3_step(st) == SQLITE_ROW) {
-        jb_puts(&b, (const char *)pgplex_real_sqlite3_column_text(st, 0));
+    int rc;
+    while ((rc = pgplex_real_sqlite3_step(st)) == SQLITE_ROW) {
+        const char *v = (const char *)pgplex_real_sqlite3_column_text(st, 0);
+        jb_puts(&b, v ? v : "");
         jb_putc(&b, '\n');
     }
+    if (rc != SQLITE_DONE) mig_die("schema_migrations: %s", pgplex_real_sqlite3_errmsg(db));
     pgplex_real_sqlite3_finalize(st);
     return jb_take(&b);
 }
