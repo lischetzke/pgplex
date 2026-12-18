@@ -2,6 +2,7 @@
 # End-to-end tests: real Plex (stock linuxserver image) on pgplex + PostgreSQL.
 #   test/e2e.sh fresh     Plex creates its databases from scratch on PostgreSQL
 #   test/e2e.sh migrate   seed SQLite -> pgplex -> Plex runs on it -> back to SQLite -> stock Plex
+#   test/e2e.sh plexpg    plex-postgresql fixture -> pgplex -> back to plex-postgresql
 #   test/e2e.sh all
 # Needs: ./build.sh output in dist/, the seed config from test/compose.seed.yml in
 # test/data/seed/config (claimed server), media in MEDIA_DIR (default D:/media).
@@ -155,10 +156,53 @@ test_migrate() {
     "${DC[@]}" --profile stock stop plex-stock >/dev/null
 }
 
+restore_plexpg() { # fixture from fixture-plexpg.sh into a fresh environment
+    local f=data/fixtures/plexpg-${PLEXPG_TAG:-v1.3.27}
+    [ -f "$f/plex.pgdump" ] || { echo "run test/fixture-plexpg.sh first" >&2; exit 1; }
+    reset
+    copy_seed
+    rm -f "$CFG/$DBDIR"/com.plexapp.plugins.library*
+    cp "$f/Databases"/* "$CFG/$DBDIR/"
+    "${DC[@]}" up -d --wait postgres >/dev/null
+    psql_ "CREATE SCHEMA plex; CREATE EXTENSION pg_trgm WITH SCHEMA plex" >/dev/null
+    "${DC[@]}" exec -T postgres pg_restore -U plex -d plex --no-owner < "$f/plex.pgdump" 2>&1 | grep -v 'already exists' || true
+    WATCHED=$(cat "$f/watched-key")
+}
+
+test_plexpg() {
+    log "plex-postgresql -> pgplex"
+    restore_plexpg
+    local net=pgplex-e2e_default
+    PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-plexpg-to-pgplex.sh" --config "$PWD/$CFG" --network $net
+    check "plex-postgresql schema kept as plex_plexpg" test "$(psql_ "select count(*) from pg_namespace where nspname = 'plex_plexpg'")" = 1
+    SVC=plex
+    "${DC[@]}" up -d plex
+    wait_up
+    TOKEN=$(token)
+    check "watched state from plex-postgresql" test "$(view_count "$WATCHED")" -ge 1
+    exercise
+    integrity
+    log_errors
+    "${DC[@]}" stop plex >/dev/null
+
+    log "pgplex -> plex-postgresql"
+    PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-plexpg.sh" --config "$PWD/$CFG" --network $net
+    # plex-postgresql imports a SQLite library only from a separate source and into an empty schema
+    mkdir -p data/e2e/source-db
+    mv "$CFG/$DBDIR"/com.plexapp.plugins.library.db "$CFG/$DBDIR"/com.plexapp.plugins.library.blobs.db data/e2e/source-db/
+    SVC=plexpg
+    PLEXPG_SOURCE=/source-db/com.plexapp.plugins.library.db "${DC[@]}" --profile plexpg up -d plexpg
+    wait_up
+    check "plex-postgresql sees $EXPECT_EPISODES episodes" test "$(episodes)" -eq "$EXPECT_EPISODES"
+    check "watched state back in plex-postgresql" test "$(view_count "$WATCHED")" -ge 1
+    "${DC[@]}" --profile plexpg stop plexpg >/dev/null
+}
+
 case ${1:-all} in
 fresh) test_fresh ;;
 migrate) test_migrate ;;
-all) test_fresh; test_migrate ;;
+plexpg) test_plexpg ;;
+all) test_fresh; test_migrate; test_plexpg ;;
 *) echo "usage: $0 fresh|migrate|all" >&2; exit 2 ;;
 esac
 log "$fails failure(s)"
