@@ -80,6 +80,8 @@ int pgx_integrity_check(pgx_conn *c, int quick, char ***rows, int *nrows)
         if (PQresultStatus(r) == PGRES_TUPLES_OK) {
             for (int k = 0; k < PQntuples(r); k++) {
                 const char *tab = PQgetvalue(r, k, 0), *col = PQgetvalue(r, k, 1), *seq = PQgetvalue(r, k, 2);
+                /* FTS4 docids always come from the owning row (Plex's triggers), never the sequence */
+                if (!strcmp(col, "docid")) continue;
                 char *colq = PQescapeIdentifier(c->pg, col, strlen(col));
                 jbuf q;
                 jb_init(&q);

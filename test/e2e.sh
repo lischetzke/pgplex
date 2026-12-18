@@ -32,7 +32,7 @@ jq_() { python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 
 wait_up() {
     for _ in $(seq 1 120); do
-        if curl -fsS -o /dev/null "$URL/identity" 2>/dev/null; then return 0; fi
+        if curl -fsS "$URL/identity" >/dev/null 2>&1; then return 0; fi
         sleep 2
     done
     echo "Plex did not come up" >&2
@@ -94,7 +94,7 @@ exercise() { # scan state, watched state, search, restart persistence
     local key
     key=$(first_episode)
     check "search finds the show" test "$(search_hits)" -ge 1
-    api -o /dev/null "$URL/:/scrobble?key=$key&identifier=com.plexapp.plugins.library"
+    api "$URL/:/scrobble?key=$key&identifier=com.plexapp.plugins.library" >/dev/null
     check "episode $key marked watched" test "$(view_count "$key")" -ge 1
     "${DC[@]}" restart "$SVC" >/dev/null
     wait_up
@@ -138,7 +138,13 @@ test_fresh() {
     wait_up
     TOKEN=$(token)
     check "schemas created" test "$(psql_ "select count(*) from information_schema.tables where table_schema in ('plex','plex_blobs')")" -gt 100
-    api -X POST -o /dev/null "$URL/library/sections?name=TV&type=show&agent=tv.plex.agents.series&scanner=Plex%20TV%20Series&language=en-US&location=%2Fdata%2Ftv"
+    # Plex answers 400 "still starting up" for a while after /identity is up
+    local i
+    for i in $(seq 1 60); do
+        api -X POST "$URL/library/sections?name=TV&type=show&agent=tv.plex.agents.series&scanner=Plex%20TV%20Series&language=en-US&location=%2Fdata%2Ftv" >/dev/null 2>&1 && break
+        sleep 2
+    done
+    check "library section created" test "$i" -lt 60
     exercise
     check "episodes are in PostgreSQL" test "$(psql_ "select count(*) from plex.metadata_items where metadata_type = 4")" -eq "$EXPECT_EPISODES"
     integrity
