@@ -42,6 +42,13 @@ int pgx_trace_enabled(void)
     return pgplex_log_on(PGL_TRACE) && pgplex_cfg()->trace_sqlite;
 }
 
+/* Error logs carry only the start of the SQL (it can contain inlined values); full text at trace level. */
+int pgx_sql_log_len(int n)
+{
+    int max = pgx_trace_enabled() ? 1 << 20 : 300;
+    return n < 0 || n > max ? max : n;
+}
+
 const char *pgx_db_basename(sqlite3 *db)
 {
     const char *f = db ? sqlite3_db_filename(db, "main") : NULL;
@@ -204,7 +211,8 @@ void pgx_trace_exec(sqlite3 *db, const char *sql, int rc, uint64_t us)
     jbuf b;
     jb_init(&b);
     jb_kv_str(&b, "db", pgx_db_basename(db));
-    jb_kv_str(&b, "sql", sql);
+    jb_key(&b, "sql");
+    jb_json_str(&b, sql, sql ? (long)strnlen(sql, (size_t)pgx_sql_log_len(-1)) : 0);
     jb_kv_int(&b, "rc", rc);
     jb_kv_int(&b, "us", (int64_t)us);
     if (rc != SQLITE_OK) jb_kv_str(&b, "err", sqlite3_errmsg(db));

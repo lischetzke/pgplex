@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -127,7 +128,7 @@ static void mkdirs_for(const char *path)
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
-            mkdir(tmp, 0755);
+            mkdir(tmp, 0700);
             *p = '/';
         }
     }
@@ -138,7 +139,7 @@ static void file_open(void)
     const char *path = pgplex_cfg()->log_file;
     if (!path || !*path) return;
     mkdirs_for(path);
-    sink_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+    sink_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
     file_checked_at_us = pgplex_now_us();
 }
 
@@ -235,6 +236,18 @@ static int send_all(int fd, const char *p, size_t n)
     return 0;
 }
 
+static int write_all(int fd, const char *p, size_t n)
+{
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
 static int severity(int level) { return level == PGL_ERROR ? 3 : level == PGL_WARN ? 4 : level == PGL_INFO ? 6 : 7; }
 
 /* Returns 0 if the batch was handed to the sink, -1 if the sink is unavailable (records are dropped). */
@@ -275,7 +288,13 @@ static int write_batch(rec *batch)
     if (b.len) {
         if (sink_kind == SINK_FILE) {
             file_rotate_if_needed();
-            if (sink_fd < 0 || write(sink_fd, b.p, b.len) < 0) rc = -1;
+            /* Plex Media Server and its scanners share the file: lock so their batches never interleave */
+            if (sink_fd < 0) rc = -1;
+            else {
+                flock(sink_fd, LOCK_EX);
+                rc = write_all(sink_fd, b.p, b.len);
+                flock(sink_fd, LOCK_UN);
+            }
         } else if (send_all(sink_fd, b.p, b.len) != 0) {
             close(sink_fd);
             sink_fd = -1;

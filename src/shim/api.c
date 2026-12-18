@@ -71,7 +71,7 @@ int sqlite3_prepare_v3(sqlite3 *db, const char *zSql, int nByte, unsigned int pr
     if (rc == SQLITE_OK && ppStmt && *ppStmt) pgx_trace_prepared(*ppStmt);
     else if (rc != SQLITE_OK && pgplex_log_on(PGL_WARN))
         pgplex_logf(PGL_WARN, "sqlite", "prepare failed on %s: %s (rc=%d) sql=%.*s", pgx_db_basename(db),
-                    sqlite3_errmsg(db), rc, nByte < 0 ? 4000 : (nByte > 4000 ? 4000 : nByte), zSql ? zSql : "");
+                    sqlite3_errmsg(db), rc, pgx_sql_log_len(nByte), zSql ? zSql : "");
     return rc;
 }
 

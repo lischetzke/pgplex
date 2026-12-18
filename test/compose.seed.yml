@@ -1,0 +1,24 @@
+# Stock linuxserver Plex with pgplex in pure-SQLite mode (no PGPLEX_PG_*): records every statement Plex runs.
+# Produces the golden SQLite seed (test/data/seed/config) and the query corpus (test/data/logs/pgplex.log).
+name: pgplex-seed
+services:
+  plex:
+    image: ${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Berlin
+      - VERSION=docker
+      - PLEX_CLAIM=${PLEX_CLAIM:-}
+      - PGPLEX_LOG_LEVEL=trace
+      - PGPLEX_TRACE_SQLITE=1
+      - PGPLEX_LOG_BINDS=1
+      - PGPLEX_LOG_FILE=/logs/pgplex.log
+      - PGPLEX_LOG_MAX_MB=500
+    ports:
+      - "32410:32400"
+    volumes:
+      - ../dist/libsqlite3.so:/usr/lib/plexmediaserver/lib/libsqlite3.so:ro
+      - ./data/seed/config:/config
+      - ./data/logs:/logs
+      - ${MEDIA_DIR:-D:/media}:/data/tv/My Status as an Assassin Obviously Exceeds the Hero's:ro
