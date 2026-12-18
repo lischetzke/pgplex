@@ -116,7 +116,7 @@ and the "Plex SQLite" shell. **Stop Plex first.**
 | Script | What it does |
 |---|---|
 | `scripts/migrate-sqlite-to-pgplex.sh` | Copies both SQLite files into PostgreSQL and verifies every table by content hash. The files are then emptied into schema-only "shadows". The originals are kept as `*.pre-pgplex-<time>`. |
-| `scripts/migrate-plexpg-to-pgplex.sh` | Copies the plex-postgresql library schema (renamed to `plex_plexpg` when the names clash, and kept) and the SQLite blobs.db into pgplex. Full-text tables are rebuilt from the data. |
+| `scripts/migrate-plexpg-to-pgplex.sh` | Splits plex-postgresql's schema, which holds both databases, into pgplex's two schemas. The table layout comes from a fresh database that the image's own Plex creates, and the full-text tables are rebuilt from the data. Both Plex versions must match. plex-postgresql's schema is kept, renamed to `plex_plexpg` when the names clash. |
 | `scripts/migrate-pgplex-to-sqlite.sh` | Writes the PostgreSQL data back into complete SQLite files and verifies them. Plex's own SQLite then rebuilds the full-text indexes and runs `integrity_check`. The PostgreSQL data stays. |
 | `scripts/migrate-pgplex-to-plexpg.sh` | Same as above, then moves the pgplex schemas aside. To finish, move the two files into a directory that plex-postgresql mounts at `/source-db`; it imports them into its empty schema on its next start. |
 
