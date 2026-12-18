@@ -53,6 +53,22 @@ else `plpgsql`. No extension is required.
 | collation `pgplex.icu_root` | ICU `und` | |
 | collation `pgplex.naturalsort` | ICU `und-u-kn-true` | numbers compare numerically |
 | table `pgplex.meta` | (key text primary key, value text) | `runtime_version` row |
+| table `pgplex.schema_objects` | see below | `sqlite_master` rows of the PG-side schema, written by the translator's bookkeeping statements |
+
+`pgplex.schema_objects` is created exactly as:
+
+```sql
+CREATE TABLE IF NOT EXISTS pgplex.schema_objects (schema_name text NOT NULL DEFAULT current_schema(), type text NOT NULL, name text NOT NULL, tbl_name text NOT NULL, sql text, PRIMARY KEY (schema_name, name));
+```
+
+Notes from the translator side:
+
+- The date functions are called with zero or more modifiers (`sqlite_date('now')`,
+  `sqlite_time()`), so each needs `VARIADIC text[] DEFAULT '{}'` or explicit overloads.
+- `VARIADIC "any"` can only be implemented in C. A pure SQL/plpgsql runtime cannot declare
+  `sqlite_printf`, `sqlite_format` or `sqlite_concat_ws` that way; the translator therefore casts
+  every value argument of these three to `::text`, so `(text, VARIADIC text[])` is enough.
+- `spellfix1_editdist(a, b)` is emitted as `sqlite_editdist3(a, b)`.
 
 The translator passes the whole fts row text to `sqlite_fts_match` as the columns joined with
 `' '` when the MATCH left side is the table, or the single column when it is a column.
