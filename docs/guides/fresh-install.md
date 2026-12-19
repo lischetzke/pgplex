@@ -16,8 +16,8 @@ If you already have a library, do not use this guide. Use
 ## Before you start
 
 - An amd64 host with Docker and Docker Compose.
-- pgplex is built for exactly one Plex version. This guide uses Plex `1.43.5.11079`, image
-  `lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335` (see `third_party/versions.env`).
+- pgplex is built for exactly one Plex version. This guide uses Plex `1.43.6.11212`, image
+  `lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338` (see `third_party/versions.env`).
   Other Plex versions are not supported.
 - An empty Plex config directory, here `/srv/plex/config`. `/srv` belongs to root, so first run
   `sudo mkdir -p /srv/plex && sudo chown "$USER" /srv/plex`. A database file with more than 10,000
@@ -44,13 +44,13 @@ There are two ways. Both use the same environment variables.
 
 - **(a) Stock linuxserver image plus one bind mount.** Put `libsqlite3.so` at
   `/srv/plex/pgplex/libsqlite3.so`. It is mounted read-only over Plex's own SQLite library.
-- **(b) Prebuilt image** `ghcr.io/lischetzke/pgplex:1.43.5.11079`. It is the pinned linuxserver
+- **(b) Prebuilt image** `ghcr.io/lischetzke/pgplex:1.43.6.11212`. It is the pinned linuxserver
   image with `libsqlite3.so` already in place and `pgplex-migrate` in `/usr/local/bin`. It follows
   the newest pgplex release for this Plex. To pin one release, use
-  `:1.43.5.11079-<release tag>`. Do not use the `latest` tag: it moves to the next Plex version.
+  `:1.43.6.11212-<release tag>`. Do not use the `latest` tag: it moves to the next Plex version.
 
 For option (a), download `libsqlite3.so` from the newest
-[release](https://github.com/lischetzke/pgplex/releases) for Plex 1.43.5.11079 and check it. The
+[release](https://github.com/lischetzke/pgplex/releases) for Plex 1.43.6.11212 and check it. The
 release title names the Plex version it is built for:
 
 ```sh
@@ -105,7 +105,7 @@ services:
       retries: 30
 
   plex:
-    image: lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335   # (b): ghcr.io/lischetzke/pgplex:1.43.5.11079
+    image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338   # (b): ghcr.io/lischetzke/pgplex:1.43.6.11212
     restart: unless-stopped
     depends_on:
       postgres:
@@ -199,7 +199,7 @@ docker compose exec plex grep -E 'loaded|installing runtime|connected (library|b
 You should see messages like these:
 
 ```
-pgplex <version> loaded (SQLite 3.53.3, built for Plex 1.43.5.11079, PostgreSQL routing on)
+pgplex <version> loaded (SQLite 3.53.3, built for Plex 1.43.6.11212, PostgreSQL routing on)
 connected library schema=plex server=<n> in <n> ms
 installing runtime library <hash>
 imported <n> rows of the new library database into PostgreSQL

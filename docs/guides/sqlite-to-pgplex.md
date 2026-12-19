@@ -22,8 +22,8 @@ The examples use these names. Change them to match your setup:
 
 ## Before you start
 
-- **amd64 only, one Plex version.** This pgplex release is built for Plex `1.43.5.11079`
-  (`lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335`). Check the version in Plex Web under
+- **amd64 only, one Plex version.** This pgplex release is built for Plex `1.43.6.11212`
+  (`lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338`). Check the version in Plex Web under
   Settings > General. Do not migrate a server that runs a different version.
 - **PostgreSQL** runs as service `postgres` with a database `plex` and a user `plex` that may
   create schemas. It must be PostgreSQL 15 or newer, built with ICU (the official `postgres`
@@ -116,7 +116,7 @@ PLEX_PG_PASSWORD=change-me
    ```yaml
    services:
      plex:
-       image: lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335
+       image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338
        env_file: plex.env
        environment:
          - VERSION=docker
@@ -133,7 +133,7 @@ PLEX_PG_PASSWORD=change-me
    ```yaml
    services:
      plex:
-       image: ghcr.io/lischetzke/pgplex:1.43.5.11079
+       image: ghcr.io/lischetzke/pgplex:1.43.6.11212
        env_file: plex.env
        volumes:
          - /srv/plex/config:/config
@@ -143,7 +143,7 @@ PLEX_PG_PASSWORD=change-me
    ```
 
    That tag follows the newest release for this Plex. To stay on one release, use
-   `:1.43.5.11079-<release tag>` instead.
+   `:1.43.6.11212-<release tag>` instead.
 
    Never use `VERSION=latest`. A Plex update that pgplex was not built for can break it.
 

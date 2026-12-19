@@ -40,7 +40,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
-          git add third_party
+          git add third_party README.md docs
           git commit -m "Pin Plex $TAG"
           git push origin "$branch"
           printf '%s\n\n%s\n\n%s\n' \

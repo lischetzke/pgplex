@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Pins pgplex to a linuxserver Plex image: updates third_party/versions.env (image, digest,
-# Plex version, matching SQLite amalgamation) and third_party/plex/<version>/*.exports.txt.
+# Plex version, matching SQLite amalgamation), third_party/plex/<version>/*.exports.txt and the
+# Plex version named in README.md and docs/.
 # Usage: tools/plex-refresh.sh lscr.io/linuxserver/plex:<tag>
 # SPDX-License-Identifier: LGPL-3.0-only
 set -euo pipefail
@@ -34,6 +35,17 @@ mkdir -p "$out"
 nm=nm; command -v nm >/dev/null || nm="tools/dev.sh nm"   # Windows hosts: binutils from the dev image
 $nm -D --defined-only "$tmp/libsqlite3.so" | awk '{print $3}' | grep -v '^_' | sort -u > "$out/libsqlite3.exports.txt"
 $nm -D --defined-only "$tmp/libc.so" | awk '{print $3}' | sed 's/@.*//' | sort -u > "$out/libc.exports.txt"
+
+# the docs name the pinned Plex: move them along. Lines about plex-postgresql keep their version
+# (it runs its own Plex): keep such a version on the same line as the word plex-postgresql.
+old_version=$(sed -n 's/^PLEX_VERSION=//p' third_party/versions.env)
+old_tag=$(sed -n 's/^PLEX_IMAGE=.*://p' third_party/versions.env)
+if [ "$old_version" != "$plex_version" ] || [ "$old_tag" != "$tag" ]; then
+    { git grep -lF -e "$old_version" -e "$old_tag" -- README.md docs || true; } | while read -r f; do
+        sed -i "s|${old_tag//./\\.}|$tag|g; /plex-postgresql/!s|${old_version//./\\.}|$plex_version|g" "$f"
+    done
+    git grep -n -F "$old_version" -- README.md docs | sed 's/^/left as is: /' || true
+fi
 
 set_var() { sed -i "s|^$1=.*|$1=$2|" third_party/versions.env; }
 set_var PLEX_VERSION "$plex_version"

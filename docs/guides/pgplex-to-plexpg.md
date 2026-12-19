@@ -21,7 +21,7 @@ again after running it on pgplex. There are two ways:
 ## Before you start
 
 - Docker compose, with a PostgreSQL service `postgres` and a Plex service `plex` that runs pgplex
-  (the stock linuxserver image with the `libsqlite3.so` mount, or `ghcr.io/lischetzke/pgplex:1.43.5.11079`).
+  (the stock linuxserver image with the `libsqlite3.so` mount, or `ghcr.io/lischetzke/pgplex:1.43.6.11212`).
 - The examples use `/srv/plex/config` as Plex's `/config` and an env file `/srv/plex/plex.env`
   next to the compose file:
 
@@ -39,8 +39,13 @@ again after running it on pgplex. There are two ways:
   with `sha256sum -c SHA256SUMS` and make the tool executable (`chmod +x pgplex-migrate`). Or run
   `./build.sh`: it writes `dist/`. To keep `pgplex-migrate` elsewhere, pass its absolute path with
   `--migrate /path/to/pgplex-migrate`.
-- A plex-postgresql image whose Plex has the same database schema as pgplex's Plex
-  (1.43.5.11079). The tests use `ghcr.io/cgnl/plex-postgresql-linuxserver:v1.3.27`.
+- For the "keep" way: a plex-postgresql image that runs the same Plex version as your pgplex
+  (1.43.6.11212 for this guide). Plex databases cannot be downgraded, and the migration does not
+  check this for you. Once your library has run on a Plex that no plex-postgresql image has, you
+  cannot take it back to plex-postgresql with your changes; use the "throw away" way or
+  [pgplex-to-sqlite.md](pgplex-to-sqlite.md) instead. If you never updated Plex after moving to
+  pgplex, follow this guide in the tag of the pgplex release you run.
+  On 2026-12-19, plex-postgresql v1.3.28 (its newest release) runs Plex 1.43.5.11079.
 - Make a backup. Stop Plex, then:
 
   ```sh
@@ -122,7 +127,7 @@ Remove the `libsqlite3.so` mount (or the pgplex image), add the `/source-db` mou
 ```yaml
 services:
   plex:
-    image: ghcr.io/cgnl/plex-postgresql-linuxserver:v1.3.27
+    image: ghcr.io/cgnl/plex-postgresql-linuxserver:<tag>   # the plex-postgresql release with your Plex version
     env_file: /srv/plex/plex.env
     # ... your ports, media volumes and other settings
     environment:
@@ -238,7 +243,7 @@ pinned Plex image, from the repository checkout:
 docker run --rm --entrypoint "" -v /srv/plex/config:/config \
     -v "$PWD/dist/pgplex-migrate:/usr/local/bin/pgplex-migrate:ro" \
     --env-file /srv/plex/plex.env --network plex_default \
-    lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335 /usr/local/bin/pgplex-migrate check
+    lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338 /usr/local/bin/pgplex-migrate check
 ```
 
 It prints `library: ok` and `blobs: ok`, or `PROBLEMS FOUND`. It only checks files still in the

@@ -15,13 +15,21 @@ use [sqlite-to-pgplex.md](sqlite-to-pgplex.md) instead.
 ## Before you start
 
 - **amd64 only.** pgplex supports one Plex version per release. This guide uses Plex
-  `1.43.5.11079` (linuxserver tag `1.43.5.11079-b3b13e506-ls335`), as pinned in
+  `1.43.6.11212` (linuxserver tag `1.43.6.11212-fa660d0cd-ls338`), as pinned in
   `third_party/versions.env`.
 - **Both Plex versions must match.** Your plex-postgresql server must already run the Plex
   version that pgplex was built for. The migration compares Plex's schema migrations on both sides
   and refuses when they differ (see [If something goes wrong](#if-something-goes-wrong)). If your
   plex-postgresql runs an older Plex, update it to that version with plex-postgresql first and
-  let Plex start once.
+  let Plex start once. If plex-postgresql has no image for that Plex yet, use the pgplex release
+  built for the Plex your plex-postgresql runs, and the guide in that release's tag. Each release
+  names its Plex version in its title.
+  On 2026-12-19, plex-postgresql v1.3.28 (its newest release) runs Plex 1.43.5.11079.
+- **Later Plex updates close the way back.** Once on pgplex, you can move to a newer pgplex
+  release with its Plex like any Plex update: Plex brings its database up to date when it starts.
+  After that, [going back to plex-postgresql with your changes](pgplex-to-plexpg.md) needs a
+  plex-postgresql that runs the same newer Plex. Plex databases cannot be downgraded. Stay on the
+  matching release while you may still want to go back.
 - **PostgreSQL 15 or newer, built with ICU** (the official `postgres` images are).
 - **Disk space.** PostgreSQL needs room for a second copy of the library while the old schema is
   kept.
@@ -156,7 +164,7 @@ removes its data. With `--keep` the data stays; `test/rehearse.sh --clean` remov
    ```yaml
    services:
      plex:
-       image: lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335
+       image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338
        env_file: plex.env
        environment:
          - VERSION=docker
@@ -165,8 +173,8 @@ removes its data. With `--keep` the data stays; `test/rehearse.sh --clean` remov
          - /srv/plex/pgplex/libsqlite3.so:/usr/lib/plexmediaserver/lib/libsqlite3.so:ro
    ```
 
-   Or use the prebuilt image `ghcr.io/lischetzke/pgplex:1.43.5.11079` without the extra mount. It
-   follows the newest release for this Plex; to pin one, use `:1.43.5.11079-<release tag>`.
+   Or use the prebuilt image `ghcr.io/lischetzke/pgplex:1.43.6.11212` without the extra mount. It
+   follows the newest release for this Plex; to pin one, use `:1.43.6.11212-<release tag>`.
    Keep your other settings (`PUID`, `PGID`, `TZ`, media mounts, ports).
    - Remove the `/source-db` mount and `PLEX_SQLITE_SOURCE`. They belong to plex-postgresql.
    - `PLEX_PG_SCHEMA` can stay. pgplex ignores it.
@@ -242,8 +250,8 @@ in the Databases directory, the migration is finished. Do not run it again and n
 | `N other connection(s) to this database (NAMES): stop Plex first` | Something still uses the database: Plex on another host, `psql`, an admin tool. Stop it. |
 | `... is in use (its -wal file stays after closing): stop Plex first` | A process still has the file open. Stop Plex. |
 | `pgplex-migrate not found at ...` | Put it at `dist/pgplex-migrate` or pass `--migrate PATH`. |
-| `plex-postgresql's database lacks N migration(s) of this image's Plex 1.43.5.11079 (...): run this Plex version with plex-postgresql first, or use the matching pgplex release` | Your plex-postgresql runs an older Plex. Update it to this version, start it once, stop it, and run again. |
-| `plex-postgresql's database comes from a Plex newer than this image's 1.43.5.11079 (N newer or unknown migration(s): ...): use the matching pgplex release` | Your Plex is newer than this pgplex. Wait for a pgplex release for your Plex version. Do not downgrade. |
+| `plex-postgresql's database lacks N migration(s) of this image's Plex VERSION (...): run this Plex version with plex-postgresql first, or use the matching pgplex release` | Your plex-postgresql runs an older Plex than this pgplex. Use the pgplex release built for the Plex your plex-postgresql runs (the release title names it), with the guide in that release's tag. Or, once plex-postgresql has an image with this Plex version, update it, start it once, stop it, and run again. |
+| `plex-postgresql's database comes from a Plex newer than this image's VERSION (N newer or unknown migration(s): ...): use the matching pgplex release` | Your Plex is newer than this pgplex. Wait for a pgplex release for your Plex version. Do not downgrade. |
 | `schema plex has no plex-postgresql tables` | If `\dn` shows `plex_plexpg`, an earlier run renamed it: run again with `-- --src-schema plex_plexpg` (see below the table for `--only` and `--force`). Otherwise it is the wrong database or schema: check `PLEX_PG_DATABASE`, or pass `-- --src-schema NAME`. |
 | `schema plex_plexpg already exists; drop it or pass --src-schema plex_plexpg` | A `plex_plexpg` from an earlier migration still exists. Rename it aside, for example `ALTER SCHEMA plex_plexpg RENAME TO plex_plexpg_old`, and run again. Do not pass `--src-schema plex_plexpg`: that would migrate the old backup. |
 | `schema plex already holds pgplex data; --force replaces it` | Only if no `com.plexapp.plugins.library.db.plexpg-*` file exists: run again with `-- --src-schema plex_plexpg --force`. |

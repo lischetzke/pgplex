@@ -37,7 +37,7 @@ PostgreSQL and run there.
 ```yaml
 services:
   plex:
-    image: lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335
+    image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338
     environment:
       - VERSION=docker
       - PLEX_PG_HOST=postgres          # or PGPLEX_PG_HOST; a socket directory works too
@@ -158,7 +158,8 @@ moves each marker along with the file it belongs to, as `*.plexpg-<time>.plex-pg
 - If you only switch the image back, plex-postgresql stops before it touches PostgreSQL. Its log
   says `SQLite source is the shadow destination`. The container keeps running, but Plex does not
   start, and nothing has changed.
-- To go back and keep what changed under pgplex, use `migrate-pgplex-to-plexpg.sh`.
+- To go back and keep what changed under pgplex, use `migrate-pgplex-to-plexpg.sh`. This needs a
+  plex-postgresql that runs the same Plex version as pgplex: Plex databases cannot be downgraded.
 - To go back and throw away what changed under pgplex:
   1. Stop Plex.
   2. Rename the schemas: `plex` to `plex_pgplex_<time>`, `plex_blobs` to `plex_blobs_pgplex_<time>`, then
@@ -188,7 +189,10 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how translation, transactions and locki
 
 ## Limitations
 
-- Only amd64 and the pinned Plex version are supported.
+- Only amd64 is supported, and each release only the Plex version it was built for (named in the
+  release title; `master` follows the newest public Plex). To move a library between
+  plex-postgresql and pgplex, both must run the same Plex version.
+  On 2026-12-19, plex-postgresql v1.3.28 runs Plex 1.43.5.11079: use the pgplex release for it.
 - A few statements read PostgreSQL tables but write local SQLite tables (the spellfix rebuild).
   They run on the local shadow for now, so the spell-correction index can be incomplete.
 - Backups: use `pg_dump` for the schemas plus a copy of the shadow files. Plex's own scheduled

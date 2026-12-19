@@ -17,7 +17,7 @@ To move to plex-postgresql instead, use [pgplex-to-plexpg.md](pgplex-to-plexpg.m
 You need:
 
 - A Linux amd64 Docker host. The script runs `pgplex-migrate` in the pinned Plex image
-  (`lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335`, from `third_party/versions.env`).
+  (`lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338`, from `third_party/versions.env`).
 - A checkout of the pgplex repository at the tag of the release you run. The script needs
   `scripts/` and `third_party/versions.env`.
 - The `pgplex-migrate` binary at `dist/pgplex-migrate` in the checkout (step 1), or pass
@@ -99,8 +99,8 @@ files. Do not restore one of them on SQLite.
 
 4. Remove pgplex from your compose file. Do one of these:
    - On the stock image: delete the `libsqlite3.so` volume line.
-   - On the prebuilt image: change `image: ghcr.io/lischetzke/pgplex:1.43.5.11079` to
-     `image: lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335`.
+   - On the prebuilt image: change `image: ghcr.io/lischetzke/pgplex:1.43.6.11212` to
+     `image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338`.
 
    Also remove the `PLEX_PG_*` and `PGPLEX_*` environment variables (or `env_file: plex.env`).
    Keep everything else (PUID, PGID, TZ, ports, media volumes) unchanged. The service then looks
@@ -109,7 +109,7 @@ files. Do not restore one of them on SQLite.
    ```yaml
    services:
      plex:
-       image: lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335
+       image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338
        environment:
          - VERSION=docker
          # ...your other settings (PUID, PGID, TZ) stay as they are
@@ -246,8 +246,8 @@ leaves PostgreSQL untouched.
    No file named `com.plexapp.plugins.library*.db-wal`, `-shm` or `-journal` may be left beside
    the renamed shadows. SQLite would replay it into the shadow and damage it.
 3. Put back the exact image you used before, with `VERSION=docker`: the stock
-   `lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335` with the pgplex mount, or
-   `ghcr.io/lischetzke/pgplex:1.43.5.11079`. Put the `PLEX_PG_*` settings back. Start Plex. If you
+   `lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338` with the pgplex mount, or
+   `ghcr.io/lischetzke/pgplex:1.43.6.11212`. Put the `PLEX_PG_*` settings back. Start Plex. If you
    updated Plex while on SQLite, do not use this undo.
 
 ### Go back to pgplex
