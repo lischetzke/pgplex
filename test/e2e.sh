@@ -11,6 +11,7 @@
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 cd "$(dirname "$0")"
+set -a; . ../third_party/versions.env; set +a   # compose files take PLEX_IMAGE from here
 ROOT=$(cd .. && pwd)
 SEED=data/seed/config
 CFG=data/e2e/config
@@ -30,8 +31,8 @@ token() { sed -n 's/.*PlexOnlineToken="\([^"]*\)".*/\1/p' "$CFG/Library/Applicat
 api() { curl -fsS -H "X-Plex-Token: $TOKEN" -H 'Accept: application/json' "$@"; }
 jq_() { python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 # "mode uid:gid name" of the library files, as a container sees them
-dbstat() { . ../third_party/versions.env; docker run --rm --network none --entrypoint "" -v "$PWD/$CFG/$DBDIR:/d" "$PLEX_IMAGE@$PLEX_IMAGE_DIGEST" sh -c 'cd /d && stat -c "%a %u:%g %n" com.plexapp.plugins.library*'; }
-dbown() { . ../third_party/versions.env; docker run --rm --network none --entrypoint "" -v "$PWD/$CFG/$DBDIR:/d" "$PLEX_IMAGE@$PLEX_IMAGE_DIGEST" sh -c 'cd /d && chown 911:911 com.plexapp.plugins.library* && chmod 600 com.plexapp.plugins.library*.db'; }
+dbstat() { docker run --rm --network none --entrypoint "" -v "$PWD/$CFG/$DBDIR:/d" "$PLEX_IMAGE@$PLEX_IMAGE_DIGEST" sh -c 'cd /d && stat -c "%a %u:%g %n" com.plexapp.plugins.library*'; }
+dbown() { docker run --rm --network none --entrypoint "" -v "$PWD/$CFG/$DBDIR:/d" "$PLEX_IMAGE@$PLEX_IMAGE_DIGEST" sh -c 'cd /d && chown 911:911 com.plexapp.plugins.library* && chmod 600 com.plexapp.plugins.library*.db'; }
 
 wait_up() {
     for _ in $(seq 1 120); do
@@ -79,10 +80,10 @@ integrity() {
 
 log_errors() {
     local n
-    n=$(grep -c '"level":"error"' data/logs/pgplex.log || true)
+    n=$(grep -c '"lvl":"error"' data/logs/pgplex.log || true)
     if [ "$n" = 0 ]; then ok "no errors in pgplex.log"; else
         bad "$n errors in pgplex.log"
-        grep '"level":"error"' data/logs/pgplex.log | cut -c1-400 | sort | uniq -c | sort -rn | head -15
+        grep '"lvl":"error"' data/logs/pgplex.log | cut -c1-400 | sort | uniq -c | sort -rn | head -15
     fi
     local pms="$CFG/Library/Application Support/Plex Media Server/Logs/Plex Media Server.log"
     if [ -f "$pms" ]; then
@@ -121,14 +122,13 @@ dbrepair() { # label: DBRepair "check" on $CFG's databases, Plex stopped
     fi
     local out
     out=$(docker run --rm --entrypoint "" -v "$PWD/$CFG/$DBDIR:/db" -v "$PWD/$dir:/dbrepair:ro" \
-        "${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}" \
+        "$PLEX_IMAGE@$PLEX_IMAGE_DIGEST" \
         sh -c 'cd /tmp && /dbrepair/DBRepair --databases /db --notrunning check exit' 2>&1)
     check "DBRepair check ($1): main" grep -q 'Main  DB is OK' <<<"$out"
     check "DBRepair check ($1): blobs" grep -q 'Blobs DB is OK' <<<"$out"
 }
 
 migrate_direct() { # pgplex-migrate CMD, without the script's container check
-    . ../third_party/versions.env
     docker run --rm --entrypoint "" -v "$PWD/$CFG:/config" -v "$ROOT/dist/pgplex-migrate:/usr/local/bin/pgplex-migrate:ro" \
         --network pgplex-e2e_default -e PLEX_PG_HOST=postgres -e PLEX_PG_PASSWORD=plex-test "$PLEX_IMAGE" /usr/local/bin/pgplex-migrate "$@"
 }
@@ -157,7 +157,20 @@ test_fresh() {
     check "episodes are in PostgreSQL" test "$(psql_ "select count(*) from plex.metadata_items where metadata_type = 4")" -eq "$EXPECT_EPISODES"
     integrity
     log_errors
-    "${DC[@]}" stop plex >/dev/null
+
+    log "the migration tools refuse a running Plex; --stop-plex"
+    local net=pgplex-e2e_default out before
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-sqlite.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
+    check "the script refuses while Plex's container is running" grep -q 'pgplex-e2e-plex-1 can write' <<<"$out"
+    # without the script (Plex on another host): pgplex's shadow has no WAL, Plex is seen by its PostgreSQL connections
+    out=$(migrate_direct pgplex-to-sqlite 2>&1) || true
+    check "pgplex-migrate refuses while Plex is connected" grep -q 'other connection(s) to this database.*stop Plex first' <<<"$out"
+    before=$(dbstat | grep -E 'library(\.blobs)?\.db$')
+    out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-pgplex-to-sqlite.sh" --config "$PWD/$CFG" --network $net --stop-plex 2>&1)
+    printf '%s\n' "$out"
+    check "--stop-plex stopped Plex's container" grep -q 'stopping container pgplex-e2e-plex-1' <<<"$out"
+    check "Plex's container is stopped" test -z "$(docker ps -q --filter name=pgplex-e2e-plex-1)"
+    check "exported databases keep the mode and owner of the files they replace" test "$(dbstat | grep -E 'library(\.blobs)?\.db$')" = "$before"
 }
 
 test_migrate() {
@@ -217,6 +230,17 @@ test_plexpg() {
     # plex-postgresql's files are shadows: the SQLite route must refuse them
     out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-sqlite-to-pgplex.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
     check "sqlite-to-pgplex refuses plex-postgresql's shadow" grep -q 'is a plex-postgresql shadow' <<<"$out"
+    # a library moves between plex-postgresql and pgplex only at the same Plex version
+    local img=ghcr.io/cgnl/plex-postgresql-linuxserver:${PLEXPG_TAG:-v1.3.27} pg_plex
+    docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null
+    pg_plex=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$img")
+    pg_plex=${pg_plex%%-*}
+    if [ "$pg_plex" != "$PLEX_VERSION" ]; then
+        out=$(PLEX_PG_HOST=postgres PLEX_PG_PASSWORD=plex-test "$ROOT/scripts/migrate-plexpg-to-pgplex.sh" --config "$PWD/$CFG" --network $net 2>&1) || true
+        check "plexpg-to-pgplex refuses plex-postgresql's Plex $pg_plex (pgplex: $PLEX_VERSION)" grep -q 'use the matching pgplex release' <<<"$out"
+        printf '  skip the plex-postgresql round trip: %s runs Plex %s, pgplex is pinned to %s\n' "$img" "$pg_plex" "$PLEX_VERSION"
+        return
+    fi
     # a migration newer than this Plex is refused; an old one Plex no longer creates (as in a long-lived
     # library) is kept
     psql_ "INSERT INTO plex.schema_migrations (version, rollback_sql) VALUES ('600000000000', 'select 1')" >/dev/null

@@ -1,9 +1,10 @@
 # Stock linuxserver Plex with pgplex in pure-SQLite mode (no PGPLEX_PG_*): records every statement Plex runs.
+# Run with the pinned Plex: (set -a; . ../third_party/versions.env; docker compose -f compose.seed.yml up -d)
 # Produces the golden SQLite seed (test/data/seed/config) and the query corpus (test/data/logs/pgplex.log).
 name: pgplex-seed
 services:
   plex:
-    image: ${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}
+    image: ${PLEX_IMAGE:?set PLEX_IMAGE from third_party/versions.env}
     environment:
       - PUID=1000
       - PGID=1000

@@ -16,7 +16,7 @@ services:
       interval: 2s
       retries: 30
   plex:
-    image: ${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}
+    image: ${PLEX_IMAGE:?set PLEX_IMAGE from third_party/versions.env}
     depends_on:
       postgres:
         condition: service_healthy
@@ -45,7 +45,7 @@ services:
   # the same config on Plex's own SQLite, after migrating back
   plex-stock:
     profiles: [stock]
-    image: ${PLEX_IMAGE:-lscr.io/linuxserver/plex:1.43.5.11079-b3b13e506-ls335}
+    image: ${PLEX_IMAGE:?set PLEX_IMAGE from third_party/versions.env}
     environment:
       - PUID=1000
       - PGID=1000

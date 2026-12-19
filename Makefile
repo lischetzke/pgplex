@@ -1,5 +1,5 @@
 # pgplex build. Runs inside docker/build.Dockerfile (see ./build.sh); paths below are container paths.
-PLEX_VERSION   ?= 1.43.5.11079
+PLEX_VERSION   ?= $(shell sed -n "s/^PLEX_VERSION=//p" third_party/versions.env)
 PGPLEX_VERSION ?= dev
 
 SQLITE_DIR  ?= /src/sqlite

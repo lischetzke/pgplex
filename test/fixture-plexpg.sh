@@ -6,6 +6,7 @@
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 cd "$(dirname "$0")"
+set -a; . ../third_party/versions.env; set +a   # compose.pg.yml needs PLEX_IMAGE
 TAG=${PLEXPG_TAG:-v1.3.27}
 export PLEXPG_IMAGE=ghcr.io/cgnl/plex-postgresql-linuxserver:$TAG
 DC=(docker compose -f compose.pg.yml)
