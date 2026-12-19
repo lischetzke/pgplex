@@ -17,7 +17,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build library and pgplex-migrate (includes the ABI check)
         run: ./build.sh
       - name: Unit tests
@@ -25,7 +25,7 @@ jobs:
           PGPLEX_TEST_PG: host=127.0.0.1 port=5432 user=postgres password=pgplex-ci dbname=postgres
           PGPLEX_DEV_NETWORK: host
         run: tools/dev.sh make test
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pgplex-dist
           path: dist/
@@ -37,8 +37,8 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: pgplex-dist
           path: dist/
@@ -65,8 +65,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: pgplex-dist
           path: dist/
