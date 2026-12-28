@@ -37,7 +37,7 @@ PostgreSQL and run there.
 ```yaml
 services:
   plex:
-    image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338
+    image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls339
     environment:
       - VERSION=docker
       - PLEX_PG_HOST=postgres          # or PGPLEX_PG_HOST; a socket directory works too

@@ -15,7 +15,7 @@ use [sqlite-to-pgplex.md](sqlite-to-pgplex.md) instead.
 ## Before you start
 
 - **amd64 only.** pgplex supports one Plex version per release. This guide uses Plex
-  `1.43.6.11212` (linuxserver tag `1.43.6.11212-fa660d0cd-ls338`), as pinned in
+  `1.43.6.11212` (linuxserver tag `1.43.6.11212-fa660d0cd-ls339`), as pinned in
   `third_party/versions.env`.
 - **Both Plex versions must match.** Your plex-postgresql server must already run the Plex
   version that pgplex was built for. The migration compares Plex's schema migrations on both sides
@@ -164,7 +164,7 @@ removes its data. With `--keep` the data stays; `test/rehearse.sh --clean` remov
    ```yaml
    services:
      plex:
-       image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338
+       image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls339
        env_file: plex.env
        environment:
          - VERSION=docker

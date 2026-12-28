@@ -17,7 +17,7 @@ If you already have a library, do not use this guide. Use
 
 - An amd64 host with Docker and Docker Compose.
 - pgplex is built for exactly one Plex version. This guide uses Plex `1.43.6.11212`, image
-  `lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338` (see `third_party/versions.env`).
+  `lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls339` (see `third_party/versions.env`).
   Other Plex versions are not supported.
 - An empty Plex config directory, here `/srv/plex/config`. `/srv` belongs to root, so first run
   `sudo mkdir -p /srv/plex && sudo chown "$USER" /srv/plex`. A database file with more than 10,000
@@ -105,7 +105,7 @@ services:
       retries: 30
 
   plex:
-    image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338   # (b): ghcr.io/lischetzke/pgplex:1.43.6.11212
+    image: lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls339   # (b): ghcr.io/lischetzke/pgplex:1.43.6.11212
     restart: unless-stopped
     depends_on:
       postgres:

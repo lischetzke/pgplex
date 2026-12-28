@@ -243,7 +243,7 @@ pinned Plex image, from the repository checkout:
 docker run --rm --entrypoint "" -v /srv/plex/config:/config \
     -v "$PWD/dist/pgplex-migrate:/usr/local/bin/pgplex-migrate:ro" \
     --env-file /srv/plex/plex.env --network plex_default \
-    lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls338 /usr/local/bin/pgplex-migrate check
+    lscr.io/linuxserver/plex:1.43.6.11212-fa660d0cd-ls339 /usr/local/bin/pgplex-migrate check
 ```
 
 It prints `library: ok` and `blobs: ok`, or `PROBLEMS FOUND`. It only checks files still in the
